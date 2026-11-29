@@ -145,6 +145,15 @@ set SCCT_RELAY_FAST_RESUME_LOG=1
 rem Watch links quiet 90 s or more (default 300): test rounds of 1-3 min leave links quiet only 107-260 s.
 rem Over 407 round-end returns (2026-11-16..20) both limits find the same two fast answers, so 90 adds no noise.
 set SCCT_RELAY_FAST_QUIET_S=90
+rem ROUND line (log only, 2026-11-29): one line per round end (the host resuming after a map-load silence) with
+rem every room player's answer time and any room leave in the next 20 s. Needs AGE LOG. 0 = off.
+set SCCT_RELAY_ROUND_LOG=1
+rem HOST line (log only, 2026-11-29): one normalized line every time a host's strict/open verdict changes
+rem (alongside the HOLD lines above, not instead of them), with the UPnP hint age if any. 0 = off.
+set SCCT_RELAY_HOST_LOG=1
+rem REJOIN line (log only, 2026-11-29): one line per player who leaves a room and comes back within 3 min,
+rem reprinted as each try resolves (stays 20 s, or leaves again), capped at 4 tries. Needs AGE LOG. 0 = off.
+set SCCT_RELAY_REJOIN_LOG=1
 rem UPnP-open shadow (log only): when a host is judged strict but its SCOPS window reported a working
 rem UPnP forward and fresh router probes reached it, log that an open-host rule would keep it open.
 rem Routing does not change. Set to 0 to turn the lines off.

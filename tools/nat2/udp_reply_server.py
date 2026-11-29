@@ -856,6 +856,28 @@ HOST_HOLD: dict = {}       # host ip -> {"state": "unknown" | "strict" | "open",
 RELAY_COLD_SEND: dict = {} # host ip -> {hole: last time the relay sent into it while it was cold (what blocks the next ping)}
 
 
+# ---- HOST verdict line (SCCT_RELAY_HOST_LOG, default on; LOG ONLY: no verdict or packet changes) ----
+# The HOLD lines below explain a verdict as it happens, each in its own words. This is one normalized line every time
+# HOST_HOLD[host]["state"] actually changes, in addition to those HOLD lines (not a replacement), so a scan of the log
+# finds every flip and its UPnP evidence without parsing each HOLD line's own wording:
+#   HOST: COOLDOR <ip> -> strict (no reply on cold hole 45007) upnp_hint=no
+#   HOST: DORIAN_D <ip> -> open (reports its public address) upnp_hint=no
+#   HOST: COOLDOR <ip> -> open (2 clean answers within 2s) upnp_hint=yes age=4min
+HOST_LOG = _env_on("SCCT_RELAY_HOST_LOG", "1")
+
+
+def host_verdict_log(host: str, new_state: str, why: str, now: float) -> None:
+    if not HOST_LOG:
+        return
+    try:
+        hint = SHADOW_HINT.get(host)
+        hint_ok = hint is not None and now - hint <= UPNP_OPEN_HINT_S
+        age = f" age={(now - hint) / 60:.0f}min" if hint_ok else ""
+        log(f"HOST: {_hname(host)} -> {new_state} ({why}) upnp_hint={'yes' if hint_ok else 'no'}{age}")
+    except Exception as e:  # noqa: BLE001 - log-only feature, must never affect a verdict
+        log(f"HOST line error (ignored): {e!r}")
+
+
 # Downgrade (SCCT_RELAY_HOLD_DOWNGRADE, default on): a host judged open is judged strict after all when a link of it gets
 # no reply on its hole while the host answers others (the no-reply move). 2026-11-15 06:00:02 COOLDOR (forward and UPnP
 # off) answered a never-pinged hole in 0.1 s and was judged open; at 06:04:30 a hole went unanswered 52 s, and at the
@@ -873,6 +895,7 @@ def hold_downgrade(host: str, why: str) -> None:
     st.pop("probe", None)
     log(f"HOLD: host {host} was judged open but {why}: strict after all - from now on a joiner waits on a cold hole "
         f"until the host's ping opens it")
+    host_verdict_log(host, "strict", why, time.monotonic())
     upnp_open_shadow(host, f"downgraded from open: {why}")
 
 
@@ -904,6 +927,7 @@ def hold_noreply_verdict(host: str, hole: int, start: float, now: float, who: st
     log(f"HOLD: host {host} is strict (no port forward?): {who} got no reply for {now - start:.0f}s on hole {hole}, which "
         f"was dead when the link started ({ages}), while the host answered others. From now on a joiner waits on a cold "
         f"hole until the host's ping opens it")
+    host_verdict_log(host, "strict", f"no reply on cold hole {hole} for {now - start:.0f}s", now)
     upnp_open_shadow(host, f"no reply on dead hole {hole} for {now - start:.0f}s")
     pause_shadow_note(host, hole, now, f"no reply on dead hole {hole} for {now - start:.0f}s")
 
@@ -1404,6 +1428,9 @@ def hold_detect(now: float) -> None:
                 log(f"HOLD: host {host} answered on hole {port} {hd[port] - t0:.1f}s after the first packet into it, before "
                     f"any ping there: open NAT or port forward - joiners are sent through new holes at once"
                     + (f" ({OPEN_PROOF} clean answers)" if OPEN_STRICT and OPEN_PROOF > 1 else ""))
+                host_verdict_log(host, "open",
+                                  f"{st['open_hits']} clean answers within {hd[port] - t0:.0f}s" if OPEN_STRICT and OPEN_PROOF > 1
+                                  else f"a clean answer within {hd[port] - t0:.0f}s", now)
                 break
             if HOST_TRAFFIC.get(host, {}).get(port, -1e9) >= t0 or now - t0 > 30:
                 pr.pop(port, None)       # the host pinged it meanwhile, or no verdict in 30 s: no evidence either way
@@ -1463,6 +1490,7 @@ def hold_detect(now: float) -> None:
             log(f"HOLD: host {host} is strict (no port forward?): {_who(ep[0])}:{ep[1]} sent {n} packets into cold hole {port} "
                 f"in {now - t0:.1f}s and got nothing back while the host was sending on other holes. From now on a joiner "
                 f"waits on a cold hole until the host's ping opens it, and the ping goes to holes nothing was sent into")
+            host_verdict_log(host, "strict", f"no reply on cold hole {port} after {n} packets in {now - t0:.1f}s", now)
             upnp_open_shadow(host, f"nothing back on cold hole {port}")
             pause_shadow_note(host, port, now, f"nothing back on cold hole {port}")
             break
@@ -1573,6 +1601,7 @@ def relay_control(data: bytes, addr: tuple[str, int]) -> None:
             # was slow to answer after a map, and a later join (StandaloneF0X) was held and failed.
             HOST_HOLD[h] = {"state": "open", "public": True}
             log(f"HOLD: host {h} reports its public address as its own (no router in front): open, joiners are sent at once")
+            host_verdict_log(h, "open", "reports its public address", time.monotonic())
         if LEAVE_GRACE and RELAY_HOLES:
             forget_idle_links(j, time.monotonic(), f"join room {m.get('room')}")
     elif op == "unmap":
@@ -1621,6 +1650,10 @@ def reset_joiner(j: str, why: str) -> None:
     tnow = time.monotonic()
     if FAST_RESUME_LOG:
         fast_resume_leave(j, why, tnow)
+    if ROUND_LOG:
+        round_leave(j, why, tnow)
+    if REJOIN_LOG:
+        rejoin_leave(j, why, tnow)
     for h, hv in RELAY_HOSTS.items():
         eps = [e for e in hv["eps"] if e[0] == j]
         if SILENCE_LOG:
@@ -1828,6 +1861,8 @@ def relay_from_host(data: bytes, addr: tuple[str, int], now: float, nat_port: in
         hd = HOST_DATA.setdefault(addr[0], {})
         if now - max(hd.values(), default=-1e9) > 2.0:
             hv["host_active_since"] = now    # the host is sending game data again (after a map load or a lull)
+            if ROUND_LOG:
+                round_mark(addr[0], now)
         hd[nat_port] = now
         ext = HOST_EXT.setdefault(addr[0], {})
         if ext.get(nat_port) != addr[1]:
@@ -2075,6 +2110,181 @@ def fast_resume_tick(now: float) -> None:
                 f"this run: fast answers {FAST_STATS['fast']}, followed by a room leave {FAST_STATS['left']}, stayed {FAST_STATS['stayed']} (log only)")
 
 
+def _name(ip: str) -> str:
+    """Like _who() but without the IP, for lines that list several players by name (ROUND, REJOIN)."""
+    u = (RELAY_MAP.get(ip) or {}).get("user")
+    return u or ip
+
+
+# ---- ROUND line (SCCT_RELAY_ROUND_LOG, default on; LOG ONLY: no routing or verdict changes) ----
+# The Snake drop (Strider hosting, 19 Nov 00:36) and the Irwin drop (Snake hosting, 19 Nov 23:46) looked the same in the
+# AGE lines and took a hand comparison to tell apart. A round end is the same moment age_start() already calls
+# "host-loading"/"after-load" (hv["host_active_since"] updated: the host went quiet on every hole for >2s, then sent game
+# data again - a map load). This line gathers that moment's answer for every player the relay has mapped to the host and,
+# after a 20s watch, says who left:
+#   ROUND: host STRIDERSTROKE end 00:36:01 answers: SNAKE 0.1s, DORIAN_D 25.4s, StandaloneF0X 35.1s; leaves in 20s: none
+#   ROUND: host SNAKE end 23:46:18 answers: WICKED 8.0s, IY0 0.0s, DORIAN_D 9.2s; leaves in 20s: IY0 at 6.5s (GROUP_LEAVE)
+ROUND_LOG = _env_on("SCCT_RELAY_ROUND_LOG", "1")
+ROUND_WATCH_S = float(os.environ.get("SCCT_RELAY_ROUND_WATCH_S", "20"))
+ROUND_WATCH: dict = {}   # host ip -> {"t0", "ts", "players": [joiner ip, ...], "answers": {ip: wait or None}, "leaves": {ip: t}}
+_ROUND_ERR = []
+
+
+def _round_safe(fn):
+    def run(*a, **k):
+        if not ROUND_LOG or _ROUND_ERR:
+            return None
+        try:
+            return fn(*a, **k)
+        except Exception as e:      # noqa: BLE001 - log-only feature
+            _ROUND_ERR.append(e)
+            log(f"ROUND error (logging off from here): {e!r}")
+            return None
+    run.__name__ = fn.__name__
+    return run
+
+
+@_round_safe
+def round_mark(host: str, now: float) -> None:
+    """Called right when the host resumes sending game data after a >2s silence on every hole (a map/round load)."""
+    if host in ROUND_WATCH:
+        return   # already watching this host's last round end; let it close out first
+    players = sorted({j for j, ent in RELAY_MAP.items() if ent.get("host") == host})
+    if not players:
+        return
+    ROUND_WATCH[host] = {"t0": now, "ts": now_ts()[11:19], "players": players, "answers": {}, "leaves": {}}
+
+
+@_round_safe
+def round_track(rec: dict, now: float, outcome: str, why: str) -> None:
+    """Called with every finished AGE record: feeds a player's answer time into any round end it belongs to."""
+    w = ROUND_WATCH.get(rec["host"])
+    if w is None or rec["ctx"] not in ("host-loading", "after-load"):
+        return
+    ip = rec["ep"][0]
+    if ip not in w["players"] or ip in w["answers"]:
+        return
+    if outcome == "answered":
+        w["answers"][ip] = now - rec["t0"]
+    elif "no host packet in" in why:   # the AGE_TIMEOUT_S case specifically - "never", not just forgotten by a reset
+        w["answers"][ip] = None
+
+
+@_round_safe
+def round_leave(j: str, why: str, now: float) -> None:
+    """Called on every GROUP_LEAVE: notes it against any round end still inside its leaves-in-20s window."""
+    if not why.startswith("GROUP_LEAVE"):
+        return
+    for w in ROUND_WATCH.values():
+        if j in w["players"] and j not in w["leaves"] and now - w["t0"] <= ROUND_WATCH_S:
+            w["leaves"][j] = now - w["t0"]
+
+
+@_round_safe
+def round_tick(now: float) -> None:
+    for host, w in list(ROUND_WATCH.items()):
+        elapsed = now - w["t0"]
+        if elapsed < ROUND_WATCH_S:
+            continue
+        missing = [p for p in w["players"] if p not in w["answers"]]
+        if missing and elapsed < AGE_TIMEOUT_S + 1:
+            continue   # give a straggler until its own AGE timeout before calling it "never"
+        ROUND_WATCH.pop(host, None)
+        answers = ", ".join(f"{_name(p)} never" if w["answers"].get(p) is None else f"{_name(p)} {w['answers'][p]:.1f}s"
+                             for p in w["players"])
+        leaves = ", ".join(f"{_name(p)} at {t:.1f}s (GROUP_LEAVE)" for p, t in w["leaves"].items()) or "none"
+        log(f"ROUND: host {_hname(host)} end {w['ts']} answers: {answers or 'none'}; leaves in {ROUND_WATCH_S:.0f}s: {leaves}")
+
+
+# ---- REJOIN line (SCCT_RELAY_REJOIN_LOG, default on; LOG ONLY: no routing or verdict changes) ----
+# A player who GROUP_LEAVEs and comes back (a fresh JOIN_ROOM, "map" control op) within REJOIN_WINDOW_S: one line per
+# try, reprinted with the whole run so far each time a try resolves (answered then left again, or stayed
+# REJOIN_WATCH_S), so even an unresolved crash loop leaves a line behind at every step:
+#   REJOIN: SNAKE try 1 answered 0.1s left after 5.0s; try 2 answered 0.1s stayed
+#   REJOIN: IY0 try 1 answered 0.0s left after 6.5s; try 2 answered 12s stayed
+# Capped at REJOIN_MAX_TRIES so a crash loop does not flood the log: REJOIN: SNAKE further tries not logged
+REJOIN_LOG = _env_on("SCCT_RELAY_REJOIN_LOG", "1")
+REJOIN_WINDOW_S = float(os.environ.get("SCCT_RELAY_REJOIN_WINDOW_S", "180"))
+REJOIN_WATCH_S = float(os.environ.get("SCCT_RELAY_REJOIN_WATCH_S", "20"))
+REJOIN_MAX_TRIES = int(os.environ.get("SCCT_RELAY_REJOIN_MAX_TRIES", "4"))
+REJOIN_PENDING_LEAVE: dict = {}   # joiner ip -> time of its most recent GROUP_LEAVE, while a rejoin may still follow
+REJOIN_SEQ: dict = {}             # joiner ip -> {"tries": [(wait or None, outcome text or None)], "cur": {"t", "wait"} or None}
+_REJOIN_ERR = []
+
+
+def _rejoin_safe(fn):
+    def run(*a, **k):
+        if not REJOIN_LOG or _REJOIN_ERR:
+            return None
+        try:
+            return fn(*a, **k)
+        except Exception as e:      # noqa: BLE001 - log-only feature
+            _REJOIN_ERR.append(e)
+            log(f"REJOIN error (logging off from here): {e!r}")
+            return None
+    run.__name__ = fn.__name__
+    return run
+
+
+def _rejoin_emit(ip: str, seq: dict) -> None:
+    parts = []
+    for i, (wait, outcome) in enumerate(seq["tries"], 1):
+        if outcome is None:
+            continue   # still being watched; nothing to say about this try yet
+        wtxt = "never" if wait is None else f"{wait:.1f}s"
+        parts.append(f"try {i} answered {wtxt} {outcome}")
+    if parts:
+        log(f"REJOIN: {_name(ip)} " + "; ".join(parts))
+
+
+@_rejoin_safe
+def rejoin_leave(j: str, why: str, now: float) -> None:
+    """Called on every GROUP_LEAVE: resolves the try being watched (if any) as 'left again', then arms the rejoin window."""
+    if not why.startswith("GROUP_LEAVE"):
+        return
+    seq = REJOIN_SEQ.get(j)
+    if seq is not None and seq.get("cur") is not None:
+        cur = seq.pop("cur")
+        i = len(seq["tries"])
+        seq["tries"][i - 1] = (cur["wait"], f"left after {now - cur['t']:.1f}s")
+        _rejoin_emit(j, seq)
+    REJOIN_PENDING_LEAVE[j] = now
+
+
+@_rejoin_safe
+def rejoin_track(rec: dict, now: float, outcome: str) -> None:
+    """Called with every finished AGE record: a 'join' context right after a tracked leave is a rejoin try."""
+    ip = rec["ep"][0]
+    leave_t = REJOIN_PENDING_LEAVE.get(ip)
+    if leave_t is None or rec["ctx"] != "join" or now - leave_t > REJOIN_WINDOW_S or outcome != "answered":
+        return
+    REJOIN_PENDING_LEAVE.pop(ip, None)
+    seq = REJOIN_SEQ.setdefault(ip, {"tries": [], "cur": None})
+    if len(seq["tries"]) >= REJOIN_MAX_TRIES:
+        if not seq.get("capped"):
+            seq["capped"] = True
+            log(f"REJOIN: {_name(ip)} further tries not logged")
+        return
+    wait = now - rec["t0"]
+    seq["tries"].append((wait, None))
+    seq["cur"] = {"t": now, "wait": wait}
+
+
+@_rejoin_safe
+def rejoin_tick(now: float) -> None:
+    for ip, seq in list(REJOIN_SEQ.items()):
+        cur = seq.get("cur")
+        if cur is not None and now - cur["t"] >= REJOIN_WATCH_S:
+            i = len(seq["tries"])
+            seq["tries"][i - 1] = (cur["wait"], "stayed")
+            seq["cur"] = None
+            _rejoin_emit(ip, seq)
+            REJOIN_SEQ.pop(ip, None)   # this run is resolved; a later leave starts a fresh try 1
+    for ip, t in list(REJOIN_PENDING_LEAVE.items()):
+        if now - t > REJOIN_WINDOW_S:
+            REJOIN_PENDING_LEAVE.pop(ip, None)   # no rejoin within the window: nothing to report
+
+
 # ---- AGE log (see AGE_LOG). Read-only: these functions only read relay state and write log lines. ----
 _AGE_ERR = []
 
@@ -2181,6 +2391,10 @@ def age_emit(rec: dict, now: float, outcome: str, via=None, why: str = "") -> No
     log(" ".join(parts))
     if FAST_RESUME_LOG:
         fast_resume_check(rec, now, outcome)
+    if ROUND_LOG:
+        round_track(rec, now, outcome, why)
+    if REJOIN_LOG:
+        rejoin_track(rec, now, outcome)
 
 
 @_age_safe
@@ -3309,6 +3523,14 @@ def main(argv=None) -> int:
         log(f"  FAST RESUME: " + (f"on (log only) - flags a link quiet >{FAST_QUIET_S:.0f}s that the host answers in "
             f"<{FAST_WAIT_S:.1f}s during a game, and whether that player leaves the room within {FAST_WATCH_S:.0f}s "
             f"('FAST RESUME' lines)" if FAST_RESUME_LOG and AGE_LOG else "on, but no lines (needs AGE LOG)" if FAST_RESUME_LOG else "off"))
+        log(f"  ROUND: " + (f"on (log only) - one 'ROUND' line per round end (the host resuming after a map-load silence): "
+            f"every room player's answer time and any room leave within {ROUND_WATCH_S:.0f}s"
+            if ROUND_LOG and AGE_LOG else "on, but no lines (needs AGE LOG)" if ROUND_LOG else "off"))
+        log(f"  HOST: " + (f"on (log only) - one 'HOST' line whenever a host's strict/open verdict changes, with the UPnP "
+            f"hint age if any (alongside the HOLD lines above, not instead of them)" if HOST_LOG else "off"))
+        log(f"  REJOIN: " + (f"on (log only) - one 'REJOIN' line per player who leaves a room and comes back within "
+            f"{REJOIN_WINDOW_S:.0f}s, reprinted as each try resolves (stays {REJOIN_WATCH_S:.0f}s or leaves again), "
+            f"capped at {REJOIN_MAX_TRIES} tries" if REJOIN_LOG and AGE_LOG else "on, but no lines (needs AGE LOG)" if REJOIN_LOG else "off"))
         log(f"  RELAY GUARD: " + (f"on (log only, nothing dropped) - per-link peak packets/s and largest packet, 'would-limit' "
             f"lines above {GUARD_PPS} pkt/s or {GUARD_MAX_PKT} B, summary every {GUARD_SUMMARY_S:.0f}s, unmapped senders counted"
             if GUARD_LOG else "off"))
@@ -3349,6 +3571,10 @@ def main(argv=None) -> int:
             fair_tick(now)
         if FAST_RESUME_LOG:
             fast_resume_tick(now)
+        if ROUND_LOG:
+            round_tick(now)
+        if REJOIN_LOG:
+            rejoin_tick(now)
         if PAUSE_SHADOW:
             pause_shadow_tick(now)
         if RELAY_HOSTS:

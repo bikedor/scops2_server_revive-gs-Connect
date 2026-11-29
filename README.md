@@ -321,6 +321,9 @@ Optional friend settings (defaults work; change only when testing):
 | `SCCT_BAN_REPLY` | how ban/unban notifications are answered (default: no reply) |
 | `SCCT_KICK_REPLY=1` | answer PLAYER_KICK with the typed reply the game reads (room id + name); `0` = old generic reply |
 | `SCCT_RELAY_SLOW_JOIN_LOG=1` | log a `SLOW JOIN` line when a new relay link has no host packet after 50 s (log only) |
+| `SCCT_RELAY_ROUND_LOG=1` | log a `ROUND` line per round end: every room player's answer time, and any room leave in the next 20 s (log only) |
+| `SCCT_RELAY_HOST_LOG=1` | log a `HOST` line whenever a host's strict/open verdict changes, with the UPnP hint age if any (log only, alongside the `HOLD` lines) |
+| `SCCT_RELAY_REJOIN_LOG=1` | log a `REJOIN` line for a player who leaves a room and comes back within 3 min, capped at 4 tries (log only) |
 | `SCCT_KICKBAN=1` | remember bans per room and refuse banned players at join; `0` turns this off |
 | `SCCT_BAN_JOIN_REASON=7` | refusal code a banned player gets (7 = room full, 1 = no longer available) |
 

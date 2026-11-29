@@ -2348,6 +2348,227 @@ def sc_slow_join_log(new):
 SCENARIOS.append(sc_slow_join_log)
 
 
+def _round_mod(on):
+    global SIM
+    SIM = Sim()
+    mod = load_relay()
+    mod.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod.ROUND_LOG = on
+    mod.ROUND_WATCH.clear()
+    mod.NAT_NAMES[HOST] = "SNAKE"
+    mod.RELAY_MAP.clear()
+    mod.RELAY_MAP[DORIAN] = {"host": HOST, "user": "IY0"}
+    mod.RELAY_MAP[THIRD] = {"host": HOST, "user": "DORIAN_D"}
+    mod.RELAY_MAP[WICKED_IP] = {"host": HOST, "user": "WICKED"}
+    return mod
+
+
+def _round_rec(ip, port, t0):
+    return {"t0": t0, "host": HOST, "ep": (ip, port), "kind": "resume", "quiet": 900.0, "state": "strict",
+            "ctx": "after-load", "hole": 45009, "cur": 45009, "data": t0 - 555, "any": t0 - 9, "cold": False,
+            "events": [], "bad": ""}
+
+
+WICKED_IP = "203.0.113.40"
+
+
+def sc_round_log(new):
+    """2026-11-29 - ROUND line (log only, SCCT_RELAY_ROUND_LOG). Replays 2026-11-19 23:46:18 (SNAKE host, the Irwin
+    drop): a round ends, WICKED/IY0/DORIAN_D each answer (IY0 well under 1 s) and IY0 leaves the room ~6.5 s later.
+    Also a normal round where everyone answers and stays ('leaves in 20s: none'), and the flag off produces no lines."""
+    mod = _round_mod(True)
+    t0 = 9000.0
+    mod.round_mark(HOST, t0)
+    mod.age_emit(_round_rec(WICKED_IP, 10071, t0), t0 + 8.0, "answered")
+    mod.age_emit(_round_rec(DORIAN, 10072, t0), t0 + 0.0, "answered")
+    mod.age_emit(_round_rec(THIRD, 10073, t0), t0 + 9.2, "answered")
+    mod.round_leave(DORIAN, "GROUP_LEAVE room 107 (IY0)", t0 + 6.5)
+    mod.round_tick(t0 + mod.ROUND_WATCH_S + 1)
+    L = [m for _, m in SIM.logs]
+    rounds = [m for m in L if m.startswith("ROUND: ")]
+    irwin = [m for m in rounds if "IY0" in m and "0.0s" in m and "6.5s" in m and "GROUP_LEAVE" in m]
+
+    mod2 = _round_mod(True)
+    t1 = 20000.0
+    mod2.round_mark(HOST, t1)
+    mod2.age_emit(_round_rec(WICKED_IP, 10071, t1), t1 + 1.0, "answered")
+    mod2.age_emit(_round_rec(DORIAN, 10072, t1), t1 + 2.0, "answered")
+    mod2.age_emit(_round_rec(THIRD, 10073, t1), t1 + 3.0, "answered")
+    mod2.round_tick(t1 + mod2.ROUND_WATCH_S + 1)
+    normal = [m for m in (m for _, m in SIM.logs) if m.startswith("ROUND: ") and "leaves in 20s: none" in m]
+
+    off = _round_mod(False)
+    t2 = 30000.0
+    off.round_mark(HOST, t2)
+    off.age_emit(_round_rec(DORIAN, 10072, t2), t2 + 0.1, "answered")
+    off.round_tick(t2 + off.ROUND_WATCH_S + 1)
+    off_lines = [m for _, m in SIM.logs if m.startswith("ROUND")]
+
+    ok = (len(rounds) == 1 and bool(irwin) and bool(normal) and not off_lines) if new else True
+    return ok, (f"ROUND lines {len(rounds)} (want 1), Irwin line matched {bool(irwin)}, normal round 'none' matched "
+                f"{bool(normal)}, lines with it off {len(off_lines)}" + (f"\n      e.g. {rounds[0][:230]}" if rounds else ""))
+
+
+SCENARIOS.append(sc_round_log)
+
+
+def sc_host_log(new):
+    """2026-11-29 - HOST line (log only, SCCT_RELAY_HOST_LOG). A no-reply strict verdict (hold_noreply_verdict), the
+    common no-reply-move strict verdict in hold_detect's own probe sweep (2026-11-29: Grok's review found this one
+    silent - a HOLD line but no HOST line), and a public-address open verdict each add one normalized 'HOST' line
+    alongside the existing HOLD line, with a fresh UPnP hint's age shown; the verdict and HOLD lines themselves are
+    unchanged, and the flag off produces no HOST lines."""
+    global SIM
+    SIM = Sim()
+    mod = load_relay()
+    mod.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod.HOST_LOG = True
+    mod.HOLD_MODE = "auto"
+    mod.HOLD_NOREPLY_STRICT = True
+    mod.NAT_NAMES[HOST] = "COOLDOR"
+    mod.HOST_HOLD.clear()
+    t0 = 2000.0
+    mod.hold_noreply_verdict(HOST, 45007, t0, t0 + 52, "DORIAN_D 198.51.100.1:51000")
+    strict_lines = [m for m in (m for _, m in SIM.logs) if m.startswith("HOST: ") and "-> strict" in m and "45007" in m]
+    hold_lines = [m for m in (m for _, m in SIM.logs) if m.startswith("HOLD: host 192.0.2.96 is strict")]
+
+    # the common path: hold_detect's own probe sweep calls a host strict with no reply on a cold hole while it answers
+    # others - this is the one Grok's review found silent.
+    SIM = Sim()
+    mod1b = load_relay()
+    mod1b.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod1b.HOST_LOG = True
+    mod1b.HOLD_MODE = "auto"
+    mod1b.NAT_NAMES[HOST] = "COOLDOR"
+    mod1b.HOST_HOLD.clear()
+    mod1b.RELAY_MAP.clear()
+    tp = 3000.0
+    mod1b.HOST_HOLD[HOST] = {"state": "unknown", "probe": {45005: (tp, mod1b.HOLD_DETECT_PKTS, (DORIAN, 10071))}}
+    mod1b.HOST_DATA[HOST] = {45006: tp + 10.0}   # the host is sending elsewhere, just not on 45005
+    now1b = tp + mod1b.HOLD_DETECT_S + 1.0
+    mod1b.hold_detect(now1b)
+    detect_strict = [m for m in (m for _, m in SIM.logs) if m.startswith("HOST: ") and "-> strict" in m and "45005" in m]
+    detect_hold = [m for m in (m for _, m in SIM.logs) if m.startswith("HOLD: host 192.0.2.96 is strict")]
+
+    PUBLIC_HOST = "203.0.113.80"
+    SIM = Sim()
+    mod2 = load_relay()
+    mod2.time.monotonic = lambda: SIM.t
+    mod2.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod2.HOST_LOG = True
+    mod2.HOLD_MODE = "auto"
+    mod2.NAT_NAMES[PUBLIC_HOST] = "DORIAN_D"
+    mod2.HOST_HOLD.clear()
+    SIM.t = 5000.0
+    mod2.SHADOW_HINT[PUBLIC_HOST] = SIM.t - 240.0   # a UPnP hint 4 minutes ago
+    mod2.relay_control(json.dumps({"op": "map", "joiner": JOINER, "host": PUBLIC_HOST, "host_lan": PUBLIC_HOST,
+                                    "room": "9", "user": "SNAKE"}).encode(), (HOST, 45000))
+    open_lines = [m for m in (m for _, m in SIM.logs) if m.startswith("HOST: ") and "-> open" in m]
+    open_hint_yes = [m for m in open_lines if "upnp_hint=yes" in m and "age=4min" in m]
+
+    SIM = Sim()
+    off = load_relay()
+    off.log = lambda m: SIM.logs.append((SIM.t, m))
+    off.HOST_LOG = False
+    off.HOLD_MODE = "auto"
+    off.HOLD_NOREPLY_STRICT = True
+    off.NAT_NAMES[HOST] = "COOLDOR"
+    off.HOST_HOLD.clear()
+    off.hold_noreply_verdict(HOST, 45007, t0, t0 + 52, "DORIAN_D")
+    off_lines = [m for m in (m for _, m in SIM.logs) if m.startswith("HOST: ")]
+    off_hold = [m for m in (m for _, m in SIM.logs) if m.startswith("HOLD: host 192.0.2.96 is strict")]
+
+    SIM = Sim()
+    off1b = load_relay()
+    off1b.log = lambda m: SIM.logs.append((SIM.t, m))
+    off1b.HOST_LOG = False
+    off1b.HOLD_MODE = "auto"
+    off1b.NAT_NAMES[HOST] = "COOLDOR"
+    off1b.HOST_HOLD.clear()
+    off1b.RELAY_MAP.clear()
+    off1b.HOST_HOLD[HOST] = {"state": "unknown", "probe": {45005: (tp, off1b.HOLD_DETECT_PKTS, (DORIAN, 10071))}}
+    off1b.HOST_DATA[HOST] = {45006: tp + 10.0}
+    off1b.hold_detect(now1b)
+    off_detect_lines = [m for m in (m for _, m in SIM.logs) if m.startswith("HOST: ")]
+    off_detect_hold = [m for m in (m for _, m in SIM.logs) if m.startswith("HOLD: host 192.0.2.96 is strict")]
+
+    ok = (len(strict_lines) == 1 and bool(hold_lines) and len(detect_strict) == 1 and bool(detect_hold)
+          and len(open_lines) == 1 and bool(open_hint_yes) and not off_lines and bool(off_hold)
+          and not off_detect_lines and bool(off_detect_hold)) if new else True
+    return ok, (f"strict HOST lines {len(strict_lines)} (want 1, HOLD line present {bool(hold_lines)}), hold_detect "
+                f"strict HOST lines {len(detect_strict)} (want 1, HOLD line present {bool(detect_hold)}), open HOST "
+                f"lines {len(open_lines)} (want 1, with upnp_hint=yes age=4min {bool(open_hint_yes)}), lines with it "
+                f"off {len(off_lines) + len(off_detect_lines)} (HOLD lines still present "
+                f"{bool(off_hold) and bool(off_detect_hold)})"
+                + (f"\n      e.g. {strict_lines[0][:230]}" if strict_lines else "")
+                + (f"\n      e.g. {detect_strict[0][:230]}" if detect_strict else "")
+                + (f"\n      e.g. {open_lines[0][:230]}" if open_lines else ""))
+
+
+SCENARIOS.append(sc_host_log)
+
+
+def sc_rejoin_log(new):
+    """2026-11-29 - REJOIN line (log only, SCCT_RELAY_REJOIN_LOG). A player leaves and rejoins twice (try 1 answered
+    then left again, try 2 answered then stayed) in one reprinted line; a crash loop of further leave/rejoins is capped
+    at SCCT_RELAY_REJOIN_MAX_TRIES; the flag off produces no lines."""
+    REJ_IP = "203.0.113.90"
+
+    def rec(t0, port=10071):
+        return {"t0": t0, "host": HOST, "ep": (REJ_IP, port), "kind": "new", "quiet": None, "state": "strict",
+                "ctx": "join", "hole": 45009, "cur": 45009, "data": None, "any": None, "cold": False, "events": [], "bad": ""}
+
+    global SIM
+    SIM = Sim()
+    mod = load_relay()
+    mod.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod.REJOIN_LOG = True
+    mod.REJOIN_SEQ.clear()
+    mod.REJOIN_PENDING_LEAVE.clear()
+    mod.RELAY_MAP[REJ_IP] = {"host": HOST, "user": "SNAKE"}
+    t0 = 1000.0
+    mod.rejoin_leave(REJ_IP, "GROUP_LEAVE room 9 (SNAKE)", t0)                 # arms the window
+    mod.age_emit(rec(t0 + 0.1), t0 + 0.2, "answered")                          # try 1: answered 0.1s
+    mod.rejoin_leave(REJ_IP, "GROUP_LEAVE room 9 (SNAKE)", t0 + 5.2)           # left 5.0s after the answer
+    mod.age_emit(rec(t0 + 5.2), t0 + 5.3, "answered")                         # try 2: answered 0.1s
+    mod.rejoin_tick(t0 + 5.3 + mod.REJOIN_WATCH_S + 1)                        # stays out the watch: "stayed"
+    L = [m for _, m in SIM.logs]
+    rejoins = [m for m in L if m.startswith("REJOIN: SNAKE")]
+    full = [m for m in rejoins if "try 1 answered 0.1s left after 5.0s" in m and "try 2 answered 0.1s stayed" in m]
+
+    mod2 = load_relay()
+    SIM = Sim()
+    mod2.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod2.REJOIN_LOG = True
+    mod2.REJOIN_SEQ.clear()
+    mod2.REJOIN_PENDING_LEAVE.clear()
+    mod2.RELAY_MAP[REJ_IP] = {"host": HOST, "user": "SNAKE"}
+    t = 2000.0
+    for i in range(5):                        # 5 leave/rejoin cycles in a row, none ever reaching "stayed"
+        mod2.rejoin_leave(REJ_IP, "GROUP_LEAVE room 9 (SNAKE)", t)
+        t += 0.1
+        mod2.age_emit(rec(t), t + 0.1, "answered")
+        t += 1.0                              # short-lived: leaves again well inside the watch window
+    L2 = [m for _, m in SIM.logs]
+    capped = [m for m in L2 if m == "REJOIN: SNAKE further tries not logged"]
+
+    off = load_relay()
+    SIM = Sim()
+    off.log = lambda m: SIM.logs.append((SIM.t, m))
+    off.REJOIN_LOG = False
+    off.RELAY_MAP[REJ_IP] = {"host": HOST, "user": "SNAKE"}
+    off.rejoin_leave(REJ_IP, "GROUP_LEAVE room 9 (SNAKE)", t0)
+    off.age_emit(rec(t0 + 0.1), t0 + 0.2, "answered")
+    off_lines = [m for m in (m for _, m in SIM.logs) if m.startswith("REJOIN")]
+
+    ok = (len(rejoins) >= 1 and bool(full) and len(capped) == 1 and not off_lines) if new else True
+    return ok, (f"REJOIN lines {len(rejoins)}, two-try line matched {bool(full)}, capped line {len(capped)} (want 1), "
+                f"lines with it off {len(off_lines)}" + (f"\n      e.g. {full[0][:230]}" if full else ""))
+
+
+SCENARIOS.append(sc_rejoin_log)
+
+
 def main():
     allok = True
     for sc in SCENARIOS:
