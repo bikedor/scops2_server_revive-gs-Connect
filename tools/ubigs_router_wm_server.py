@@ -158,6 +158,28 @@ def room_flags_text(info) -> str:
     return f"{'RANKING' if rk else 'FREE'} {md} (byte 0x{bytes(info)[0]:02x})"
 
 
+# ---- ROOMINFO line (SCCT_ROOMINFO_LOG, default on; LOG ONLY): which of the room info's first 4 bytes the host changed ----
+# Byte 0 is the Game Type and mode (ROOM_KIND above). Bytes 1-3 are not understood yet; 2026-11-29 17:12:58 (ANDROID-DOR,
+# Orphanage revenge) they went 28 25 60 -> a8 28 60 on the one round where a player was put in as a spectator, and never
+# changed between any other pair of rounds that night. One line per change, to learn what they mean:
+#   ROOMINFO: room 105 (ANDROID-DOR, Orphanage): byte 1 28->a8, byte 2 25->28
+ROOMINFO_LOG = os.environ.get("SCCT_ROOMINFO_LOG", "1").strip().lower() not in ("0", "off", "false", "no", "")
+# START line (SCCT_RELAY_START_LOG, default on): tell the relay when a host starts a round (lobby msg 17), so it can log
+# where each room player's links stand at that moment. Log only on both sides; an older relay ignores the message.
+RELAY_START_NOTIFY = os.environ.get("SCCT_RELAY_START_LOG", "1").strip().lower() not in ("0", "off", "false", "no", "")
+
+
+def roominfo_diff(old, new) -> str:
+    """'byte 1 28->a8, byte 2 25->28' for the first 4 bytes of two room info blobs; '' when they match (or one is empty)."""
+    try:
+        a, b = bytes(old or b"")[:4], bytes(new or b"")[:4]
+        if len(a) < 4 or len(b) < 4:
+            return ""
+        return ", ".join(f"byte {i} {a[i]:02x}->{b[i]:02x}" for i in range(4) if a[i] != b[i])
+    except Exception:
+        return ""
+
+
 def _room_name_from_blob(info_blob: bytes) -> str:
     """Best-effort map/room name embedded in the 96-byte info blob (e.g. 'Cinema')."""
     try:
@@ -3040,6 +3062,16 @@ def handle_message(
                     log_line(f"[{now_ts()}] ROOM_KIND room {_rid} match {_mid} starts: {_matches[_rid].get('kind_text', 'unknown')}; room created as {_created}; host={_matches[_rid].get('host', 'unknown')!r}", log_fp=log_fp)
                 except Exception as _e:
                     log_line(f"[{now_ts()}] ROOM_KIND failed: {_e!r}", log_fp=log_fp)
+                if RELAY_START_NOTIFY:
+                    try:   # START line in the relay log (log only); the host is the one sending msg 17
+                        _mapn = ""
+                        for _rm in _lobby_state.get_rooms():
+                            if str(getattr(_rm, "group_id", "")) == str(_rid):
+                                _mapn = _room_name_from_blob(bytes(_rm.info or b""))
+                        _relay_notify({"op": "round_start", "host": str(clt.addr[0]), "room": str(_rid), "match": str(_mid),
+                                       "map": _mapn, "user": str(clt.username or "")}, log_fp=log_fp)
+                    except Exception as _e:
+                        log_line(f"[{now_ts()}] RELAY round_start notify failed: {_e!r}", log_fp=log_fp)
                 _push_room(_rid, 62, [str(_rid), str(_mid)])
                 return _lobby_reply(msg, lobby_subtype, [_rid])
             if lobby_subtype == 30:
@@ -3331,6 +3363,13 @@ def handle_message(
                             for _inf in _lobby_state.rooms.values():
                                 if str(_inf["room"].group_id) == _rid:
                                     _room = _inf["room"]
+                                    if ROOMINFO_LOG:
+                                        try:   # bytes 1-3 changed (log only)
+                                            _d31 = roominfo_diff(_room.info, _blob)
+                                            if _d31:
+                                                log_line(f"[{now_ts()}] ROOMINFO: room {_rid} ({getattr(_room, 'master', '') or '?'}, {_room_name_from_blob(bytes(_blob)) or '?'}): {_d31}", log_fp=log_fp)
+                                        except Exception as _e:
+                                            log_line(f"[{now_ts()}] ROOMINFO failed: {_e!r}", log_fp=log_fp)
                                     try:   # host switched Game Type or mode (log only)
                                         if room_flags(_room.info) != room_flags(_blob):
                                             log_line(f"[{now_ts()}] ROOM_KIND room {_rid} switched: {room_flags_text(_room.info)} -> {room_flags_text(_blob)}", log_fp=log_fp)

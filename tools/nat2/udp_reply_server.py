@@ -150,6 +150,8 @@ def handle_ping(data: bytes, addr: tuple[str, int], now: float, nat_port: int = 
             if r["port"] not in locked and ext.get(r["port"]) != addr[1]:
                 log(f"  hole {r['port']}: {addr[0]} socket 1 shows external port {addr[1]}" + (f" (was {ext[r['port']]})" if r["port"] in ext else ""))
                 ext[r["port"]] = addr[1]
+            if NATMAP_LOG:
+                natmap_ping(addr[0], r["port"], addr[1], now)
         if hit <= 2 or hit % 50 == 0:
             log(f"  HOLE PING #{hit}: {addr[0]}:{addr[1]} reached port {r.get('port')}")
         return [(srp.ack_segment(clt), (clt.addr, clt.port))]
@@ -630,6 +632,19 @@ FAIR_SHADOW = _env_on("SCCT_RELAY_FAIR_SHADOW", "0")
 FAIR_WARM_S = float(os.environ.get("SCCT_RELAY_FAIR_WARM_S", "120"))      # a warm steer this recent marks the hole as kept
 FAIR_BACK_S = float(os.environ.get("SCCT_RELAY_FAIR_BACK_S", "120"))      # owner back within this long counts as affected
 FAIR_SUMMARY_S = float(os.environ.get("SCCT_RELAY_FAIR_SUMMARY_S", "600"))
+
+# ---- Fair handout (SCCT_RELAY_FAIR_HANDOUT, default OFF; REAL: changes which hole a new link's reuse lands on) ----
+# What FAIR_SHADOW above only counted: a hole the relay kept warm for one player's idle socket (warm_pick/fair_warm_steer)
+# could be handed to a different player's new link in the "reuse an open hole" step, because that step picks the best
+# open hole without checking who it was being kept for. When this is on and the best candidate is warm for someone
+# else's idle link, the relay looks at the OTHER reusable holes (same open/idle/not-bad checks already used) for one
+# that is free or warm for this same player, and gives the new link that one instead - leaving the original owner's
+# hole untouched so their own return does not need a fresh steer. If no such alternative exists, behaviour is
+# unchanged (the warm hole is taken, same as with this flag off): this never makes a join wait longer or fail where it
+# would otherwise have succeeded, it only avoids a swap when a same-quality alternative is sitting right there. Never
+# diverts away from the hole the host is actively pinging (is_ping): that is the fastest path regardless of warmth.
+# Independent of FAIR_SHADOW (which keeps counting "taken" events only when this flag is off or no alt was found).
+FAIR_HANDOUT = _env_on("SCCT_RELAY_FAIR_HANDOUT", "0")
 FAIR_WARM_FOR = {}     # (host, hole) -> (endpoint, t of the warm steer)
 FAIR_TAKEN = {}        # (host, owner endpoint) -> (t, hole, taker endpoint)
 FAIR_STATS = {"taken": 0, "back": 0, "back_slow": 0, "alt": 0}
@@ -639,7 +654,10 @@ _FAIR_ERR = []
 
 def _fair_safe(fn):
     def run(*a, **k):
-        if not FAIR_SHADOW or _FAIR_ERR:
+        # fair_warm_steer must keep running when FAIR_HANDOUT is on even if FAIR_SHADOW (shadow logging) is off, since
+        # FAIR_HANDOUT reads FAIR_WARM_FOR too; fair_reuse/fair_back/fair_tick stay gated to FAIR_SHADOW at their own
+        # call sites regardless of this.
+        if not (FAIR_SHADOW or FAIR_HANDOUT) or _FAIR_ERR:
             return None
         try:
             return fn(*a, **k)
@@ -1633,6 +1651,12 @@ def relay_control(data: bytes, addr: tuple[str, int]) -> None:
             log(f"RELAY ctrl: unmap_any {ip} (entries dropped: {gone})")
     elif op == "reset_joiner":
         reset_joiner(str(m.get("joiner", "")), f"{m.get('why')} ({m.get('user')})")
+    elif op == "round_start":
+        # log only (START line): the host started a round; nothing here changes a mapping or a hole
+        if START_LOG:
+            start_round(str(m.get("host", "")), str(m.get("room", "")), str(m.get("match", "") or ""),
+                        str(m.get("map", "") or ""), time.monotonic())
+        return
     elif op == "clear":
         RELAY_MAP.clear()
         RELAY_HOSTS.clear()
@@ -1654,6 +1678,8 @@ def reset_joiner(j: str, why: str) -> None:
         round_leave(j, why, tnow)
     if REJOIN_LOG:
         rejoin_leave(j, why, tnow)
+    if START_LOG:
+        start_leave(j, why, tnow)
     for h, hv in RELAY_HOSTS.items():
         eps = [e for e in hv["eps"] if e[0] == j]
         if SILENCE_LOG:
@@ -2285,6 +2311,189 @@ def rejoin_tick(now: float) -> None:
             REJOIN_PENDING_LEAVE.pop(ip, None)   # no rejoin within the window: nothing to report
 
 
+# ---- NATMAP line (SCCT_RELAY_NATMAP_LOG, default on; LOG ONLY: no routing or verdict changes) ----
+# How the host's router maps its game socket: the public port each hole ping arrives from. 2026-11-29: STRIDERSTROKE
+# (strict, 3.5 h with 0 failed holes) pinged every hole from one public port, 35990; ANDROID-DOR on a Brazilian Proton
+# VPN (strict, 7 failed holes in 25 min) pinged 12 holes from 29 different ports and the same hole came back on new
+# ports. "strict" in the HOST line cannot tell those two routers apart; this line does:
+#   NATMAP: STRIDERSTROKE <ip> -> one port: 3 holes all reached from public port 35990 (...)
+#   NATMAP: ANDROID-DOR <ip> -> per-hole ports: 3 holes, 3 public ports (45001:44373 45002:52824 45003:30774) (...)
+#   NATMAP: ANDROID-DOR <ip> hole 45002 now from port 64201 (was 52824, last ping from it 61s ago)
+NATMAP_LOG = _env_on("SCCT_RELAY_NATMAP_LOG", "1")
+NATMAP_MIN_HOLES = 3             # holes needed before a verdict is printed
+NATMAP_MAX_CHANGE_LINES = 40     # per host per run, then one note and silence (the verdict line still updates)
+NATMAP_MAX_VERDICT_LINES = 6     # per host per run
+NATMAP: dict = {}   # host ip -> {"holes": {hole: [port, last ping time]}, "verdict": str|None, "changes": int}
+_NATMAP_ERR = []
+
+
+def _natmap_safe(fn):
+    def run(*a, **k):
+        if not NATMAP_LOG or _NATMAP_ERR:
+            return None
+        try:
+            return fn(*a, **k)
+        except Exception as e:      # noqa: BLE001 - log-only feature, called from the ping path
+            _NATMAP_ERR.append(e)
+            log(f"NATMAP error (logging off from here): {e!r}")
+            return None
+    run.__name__ = fn.__name__
+    return run
+
+
+def natmap_class(holes: dict) -> str | None:
+    """'one' (every hole pinged from the same public port), 'per-hole' (a different port for every hole) or 'mixed'."""
+    if len(holes) < NATMAP_MIN_HOLES:
+        return None
+    ports = [v[0] for v in holes.values()]
+    if len(set(ports)) == 1:
+        return "one"
+    if len(set(ports)) == len(ports):
+        return "per-hole"
+    return "mixed"
+
+
+@_natmap_safe
+def natmap_ping(host: str, hole: int, port: int, now: float) -> None:
+    """Called for every hole ping (the host's socket 1 reaching relay hole `hole` from public port `port`)."""
+    st = NATMAP.setdefault(host, {"holes": {}, "verdict": None, "changes": 0})
+    cur = st["holes"].get(hole)
+    if cur is not None and cur[0] != port:
+        st["changes"] += 1
+        if st["changes"] <= NATMAP_MAX_CHANGE_LINES:
+            log(f"NATMAP: {_hname(host)} hole {hole} now from port {port} (was {cur[0]}, last ping from it {now - cur[1]:.0f}s ago)")
+        elif st["changes"] == NATMAP_MAX_CHANGE_LINES + 1:
+            log(f"NATMAP: {_hname(host)} more hole port changes, not logged from here (the verdict line still updates)")
+    st["holes"][hole] = [port, now]
+    v = natmap_class(st["holes"])
+    if v is None or v == st["verdict"]:
+        return
+    st["verdict"] = v
+    st["flips"] = st.get("flips", 0) + 1
+    if st["flips"] > NATMAP_MAX_VERDICT_LINES:
+        return    # verdict keeps changing (e.g. per-hole <-> mixed): already said enough for this run
+    n = len(st["holes"])
+    if v == "one":
+        log(f"NATMAP: {_hname(host)} -> one port: {n} holes all reached from public port {port} (the router keeps one "
+            f"mapping for the game socket: a hole the host's ping opens stays usable)")
+    else:
+        pairs = " ".join(f"{h}:{p[0]}" for h, p in sorted(st["holes"].items()))
+        what = (f"{n} holes, {len(set(p[0] for p in st['holes'].values()))} public ports"
+                if v == "mixed" else f"{n} holes, {n} public ports")
+        log(f"NATMAP: {_hname(host)} -> {v} ports: {what} ({pairs}) (symmetric NAT: each hole is a separate mapping; "
+            f"expect slow or failed reconnects when this host is strict)")
+
+
+# ---- START and LEAVE lines (SCCT_RELAY_START_LOG, default on; LOG ONLY: no routing or verdict changes) ----
+# The lobby server sends {"op": "round_start"} when the host starts a round (lobby msg 17). START says where each room
+# player's links stand at that moment; LEAVE, for a GROUP_LEAVE within START_LEAVE_S of it, says whether that player had
+# a link with no path to the host at the start (the game dropping a player: "lost connection") or not (a back-out or a
+# kick). 2026-11-29 17:12:59 (ANDROID-DOR host, strict, Orphanage revenge): COOLDOR's link had been answered only 1.7 s
+# before the start after a 59 s wait (he came in as a spectator) and DORIAN_D's had been held 70 s with no path (his
+# console left 11 s later); nothing in the log said so at the time.
+#   START: host ANDROID-DOR <ip> room 105 match 25 (Orphanage): DORIAN_D NOT READY (10073 held 70s ...); COOLDOR LATE (...)
+# ready = every link in use answered; LATE = a link answered only within START_LATE_S of the start after a wait;
+# NOT READY = a link held for the host's ping or with no host data on its hole.
+#   LEAVE: DORIAN_D left room 105 11.0s after the round start; at the start: ... -> likely lost connection
+START_LOG = _env_on("SCCT_RELAY_START_LOG", "1")
+START_LEAVE_S = float(os.environ.get("SCCT_RELAY_START_LEAVE_S", "30"))
+START_LATE_S = 10.0       # a link answered this recently before the start is called "only Ns before"
+START_ACTIVE_S = 3.0      # a link the player sent on this recently counts as in use at the start
+START_WATCH: dict = {}    # host ip -> {"t0", "room", "players": [ip], "notready": {ip: text}, "left": set()}
+START_ANS: dict = {}      # joiner endpoint -> (time its last resume/new link got the host's first packet, wait)
+_START_ERR = []
+
+
+def _start_safe(fn):
+    def run(*a, **k):
+        if not START_LOG or _START_ERR:
+            return None
+        try:
+            return fn(*a, **k)
+        except Exception as e:      # noqa: BLE001 - log-only feature
+            _START_ERR.append(e)
+            log(f"START error (logging off from here): {e!r}")
+            return None
+    run.__name__ = fn.__name__
+    return run
+
+
+@_start_safe
+def start_track(rec: dict, now: float, outcome: str) -> None:
+    """Called with every finished AGE record: remembers when each link last got answered after a wait."""
+    if outcome == "answered":
+        START_ANS[rec["ep"]] = (now, now - rec["t0"])
+
+
+@_start_safe
+def start_round(host: str, room: str, match: str, mapname: str, now: float) -> None:
+    for h, w in list(START_WATCH.items()):
+        if now - w["t0"] > START_LEAVE_S:
+            START_WATCH.pop(h, None)
+    players = sorted({j for j, ent in RELAY_MAP.items() if ent.get("host") == host})
+    if not players:
+        return    # nobody relayed to this host (open host with direct joins, or a solo room): nothing to say
+    hv = RELAY_HOSTS.get(host) or {}
+    eps_all = hv.get("eps", {})
+    held = hv.get("held", {})
+    hdata = HOST_DATA.get(host, {})
+    parts, notready = [], {}
+    for j in players:
+        links, bad, late = [], False, False
+        for e in sorted(e for e in eps_all if e[0] == j and now - eps_all[e][1] <= START_ACTIVE_S):
+            hole = hv.get("src", {}).get(e)
+            h0 = held.get((e, hole)) if hole is not None else None
+            last = hdata.get(hole) if hole is not None else None
+            ans = START_ANS.get(e)
+            if h0 is not None:
+                links.append(f"{e[1]} held {now - h0[0]:.0f}s on {hole}, no path to the host yet")
+                bad = True
+            elif last is not None and now - last <= START_ACTIVE_S:
+                if ans is not None and now - ans[0] <= START_LATE_S and ans[1] > 2.0:
+                    links.append(f"{e[1]} answered only {now - ans[0]:.1f}s before the start, after a {ans[1]:.0f}s wait")
+                    late = True
+                else:
+                    links.append(f"{e[1]} answered")
+            else:
+                links.append(f"{e[1]} no host data on hole {hole} for " +
+                             (f"{now - last:.0f}s" if last is not None else "ever"))
+                bad = True
+        if not links:
+            parts.append(f"{_name(j)} no link sending (still loading?)")
+            continue
+        txt = ", ".join(links)
+        parts.append(f"{_name(j)} {'NOT READY' if bad else 'LATE' if late else 'ready'} ({txt})")
+        if bad or late:
+            notready[j] = (txt, bad)
+    START_WATCH[host] = {"t0": now, "room": room, "players": players, "notready": notready, "links": dict(
+        (j, p) for j, p in zip(players, parts)), "left": set()}
+    where = f"room {room}" + (f" match {match}" if match else "") + (f" ({mapname})" if mapname else "")
+    log(f"START: host {_hname(host)} {where}: " + "; ".join(parts))
+
+
+@_start_safe
+def start_leave(j: str, why: str, now: float) -> None:
+    """Called on every GROUP_LEAVE (reset_joiner)."""
+    if not why.startswith("GROUP_LEAVE"):
+        return
+    for host, w in list(START_WATCH.items()):
+        dt = now - w["t0"]
+        if dt > START_LEAVE_S:
+            START_WATCH.pop(host, None)
+            continue
+        if j not in w["players"] or j in w["left"]:
+            continue
+        w["left"].add(j)
+        if j in w["notready"]:
+            txt, bad = w["notready"][j]
+            log(f"LEAVE: {_name(j)} left room {w['room']} {dt:.1f}s after the round start; at the start: {txt} -> "
+                + ("likely lost connection (the game dropped the player), not a kick or a back-out" if bad else
+                   "possibly lost connection (a link came through only just before the start)"))
+        else:
+            log(f"LEAVE: {_name(j)} left room {w['room']} {dt:.1f}s after the round start; every link was answered at "
+                f"the start -> a back-out or a host kick, not a lost connection")
+
+
 # ---- AGE log (see AGE_LOG). Read-only: these functions only read relay state and write log lines. ----
 _AGE_ERR = []
 
@@ -2395,6 +2604,8 @@ def age_emit(rec: dict, now: float, outcome: str, via=None, why: str = "") -> No
         round_track(rec, now, outcome, why)
     if REJOIN_LOG:
         rejoin_track(rec, now, outcome)
+    if START_LOG:
+        start_track(rec, now, outcome)
 
 
 @_age_safe
@@ -3329,15 +3540,31 @@ def pick_hole_port(hv: dict, ep, now: float, prev_t=None, host: str = None) -> i
                 reusable.append((is_ping, mine, traffic.get(pt, 0.0), pt))
         if reusable:
             reusable.sort(reverse=True)   # prefer the ping target, then the most recently open
-            port = reusable[0][3]
+            chosen = reusable[0]
+            diverted_from = None
+            if FAIR_HANDOUT and host and not chosen[0] and len(reusable) > 1:
+                # top candidate is not the host's current ping target, so it is safe to consider an alternative
+                top_warm = FAIR_WARM_FOR.get((host, chosen[3]))
+                if top_warm is not None and now - top_warm[1] <= FAIR_WARM_S and top_warm[0][0] != ep[0] \
+                        and top_warm[0] in occupants(chosen[3]):
+                    for alt in reusable[1:]:
+                        alt_warm = FAIR_WARM_FOR.get((host, alt[3]))
+                        if alt_warm is None or now - alt_warm[1] > FAIR_WARM_S or alt_warm[0][0] == ep[0]:
+                            diverted_from = (chosen[3], top_warm[0])
+                            chosen = alt
+                            break
+            port = chosen[3]
             popped = occupants(port)
             for e in popped:               # drop the stale idle occupant(s); the new link owns the hole now
                 src.pop(e, None); probes.discard(e)
-            if FAIR_SHADOW and host:
-                fair_reuse(host, port, ep, popped, [r[3] for r in reusable[1:]], now)
-            why = "reuses open hole the host is pinging" if reusable[0][0] else f"reuses open hole (host sent {now - reusable[0][2]:.0f}s ago)"
-            if strict_h and not reusable[0][0] and pool_alive(host, port, now):
-                why = f"ready spare, kept open by keepalives (host sent {now - reusable[0][2]:.0f}s ago)"
+            if diverted_from is not None:
+                log(f"FAIR HANDOUT: hole {diverted_from[0]} stays warm for {_who(diverted_from[1][0])}:{diverted_from[1][1]}; "
+                    f"gave {_who(ep[0])}:{ep[1]} hole {port} instead")
+            if FAIR_SHADOW and host and diverted_from is None:
+                fair_reuse(host, port, ep, popped, [r[3] for r in reusable if r[3] != port], now)
+            why = "reuses open hole the host is pinging" if chosen[0] else f"reuses open hole (host sent {now - chosen[2]:.0f}s ago)"
+            if strict_h and not chosen[0] and pool_alive(host, port, now):
+                why = f"ready spare, kept open by keepalives (host sent {now - chosen[2]:.0f}s ago)"
                 pool_use(host, port, ep, now)
     if port is None and target is not None and target not in assigned:
         port, why = target, f"steered {now - clt.hole_last:.0f}s ago, waiting for the host's ping"
@@ -3511,6 +3738,9 @@ def main(argv=None) -> int:
             if UPNP_HINT else "off"))
         log(f"  FAIR SHADOW: " + (f"on (log only) - counts warm holes handed to another player's link and what that owner "
             f"then waited ('FAIR shadow' lines, summary every {FAIR_SUMMARY_S:.0f}s)" if FAIR_SHADOW else "off"))
+        log(f"  FAIR HANDOUT: " + (f"on - when a hole kept warm for one player's idle link would otherwise go to a "
+            f"different player's new link, gives the new link a different open hole instead if one is available "
+            f"('FAIR HANDOUT' lines); never diverts from the host's actively pinged hole" if FAIR_HANDOUT else "off"))
         log(f"  UPNP OPEN SHADOW: " + (f"on (log only) - when a host is judged strict, says whether its SCOPS window reported a "
             f"working UPnP forward (last {UPNP_OPEN_HINT_S:.0f}s) and fresh router probes reached it ('UPNP_OPEN shadow' lines)"
             if UPNP_OPEN_SHADOW else "off"))
@@ -3531,6 +3761,12 @@ def main(argv=None) -> int:
         log(f"  REJOIN: " + (f"on (log only) - one 'REJOIN' line per player who leaves a room and comes back within "
             f"{REJOIN_WINDOW_S:.0f}s, reprinted as each try resolves (stays {REJOIN_WATCH_S:.0f}s or leaves again), "
             f"capped at {REJOIN_MAX_TRIES} tries" if REJOIN_LOG and AGE_LOG else "on, but no lines (needs AGE LOG)" if REJOIN_LOG else "off"))
+        log(f"  NATMAP: " + (f"on (log only) - one 'NATMAP' line per host once {NATMAP_MIN_HOLES} holes are pinged: one "
+            f"public port for every hole, or a different port per hole (symmetric NAT), plus a line when a hole's port "
+            f"changes" if NATMAP_LOG else "off"))
+        log(f"  START: " + (f"on (log only) - one 'START' line when the host starts a round (sent by the lobby server): "
+            f"each room player's links at that moment; a 'LEAVE' line for a room leave within {START_LEAVE_S:.0f}s of "
+            f"it, saying whether that player had a link with no path at the start" if START_LOG else "off"))
         log(f"  RELAY GUARD: " + (f"on (log only, nothing dropped) - per-link peak packets/s and largest packet, 'would-limit' "
             f"lines above {GUARD_PPS} pkt/s or {GUARD_MAX_PKT} B, summary every {GUARD_SUMMARY_S:.0f}s, unmapped senders counted"
             if GUARD_LOG else "off"))

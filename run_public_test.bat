@@ -154,6 +154,17 @@ set SCCT_RELAY_HOST_LOG=1
 rem REJOIN line (log only, 2026-11-29): one line per player who leaves a room and comes back within 3 min,
 rem reprinted as each try resolves (stays 20 s, or leaves again), capped at 4 tries. Needs AGE LOG. 0 = off.
 set SCCT_RELAY_REJOIN_LOG=1
+rem NATMAP line (log only, 2026-11-29): per host, whether every hole ping comes from one public port
+rem (a strict host whose holes stay usable, like STRIDERSTROKE) or a different port per hole (symmetric NAT,
+rem like the Brazilian Proton server), plus a line when a hole's port changes. 0 = off.
+set SCCT_RELAY_NATMAP_LOG=1
+rem START / LEAVE lines (log only, 2026-11-29): the lobby server tells the relay when a host starts a round;
+rem START says where each room player's links are at that moment (ready / LATE / NOT READY), LEAVE says whether
+rem a room leave within 30 s of it looks like a lost connection or a back-out/kick. 0 = off (both servers).
+set SCCT_RELAY_START_LOG=1
+rem ROOMINFO line (log only, 2026-11-29, lobby server): which of the room info's first 4 bytes the host changed
+rem between rounds (bytes 1-3 are not understood yet). 0 = off.
+set SCCT_ROOMINFO_LOG=1
 rem UPnP-open shadow (log only): when a host is judged strict but its SCOPS window reported a working
 rem UPnP forward and fresh router probes reached it, log that an open-host rule would keep it open.
 rem Routing does not change. Set to 0 to turn the lines off.

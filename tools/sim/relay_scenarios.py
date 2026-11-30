@@ -2569,6 +2569,327 @@ def sc_rejoin_log(new):
 SCENARIOS.append(sc_rejoin_log)
 
 
+def _natmap_mod(on):
+    global SIM
+    SIM = Sim()
+    mod = load_relay()
+    mod.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod.NATMAP_LOG = on
+    mod.NATMAP.clear()
+    mod.NAT_NAMES[HOST] = "STRIDERSTROKE"
+    mod.NAT_NAMES[DORIAN] = "ANDROID-DOR"
+    mod.srp.ack_segment = lambda c: b"ACK"
+    return mod
+
+
+def _hole_ping(mod, clt, pid, host, port, hole, now):
+    """A hole ping through the relay's real handle_ping (request marked extra, as a steered socket-1 ping is)."""
+    clt.reqs[pid] = {"extra": True, "port": hole, "sock": 1, "pending": False}
+    return mod.handle_ping(pid.to_bytes(4, "big"), (host, port), now)
+
+
+def sc_natmap_log(new):
+    """2026-11-29 - NATMAP line (log only, SCCT_RELAY_NATMAP_LOG). STRIDERSTROKE (strict, 0 failed holes in 3.5 h)
+    pinged every hole from one public port, 35990; ANDROID-DOR on a Brazilian Proton VPN (strict, 7 failed holes in
+    25 min) pinged 12 holes from 29 ports. Replayed through the real handle_ping: one 'one port' line for the first,
+    one 'per-hole' line plus a port-change line for the second, nothing with the flag off, and the ping's ACK and the
+    relay's learned external ports identical with the flag on and off."""
+    res = {}
+    for on in (True, False):
+        mod = _natmap_mod(on)
+        a, b = Clt(), Clt()
+        a.addr, b.addr = HOST, DORIAN
+        mod.CLIENTS.extend([a, b])
+        acks, t = [], 5000.0
+        for i, hole in enumerate((45001, 45002, 45003, 45004)):            # Strider: one port for every hole
+            acks.append(_hole_ping(mod, a, 0x100 + i, HOST, 35990, hole, t + i))
+        for i, (hole, port) in enumerate(((45001, 44373), (45002, 52824), (45003, 30774), (45002, 64201))):
+            acks.append(_hole_ping(mod, b, 0x200 + i, DORIAN, port, hole, t + 10 + i * 60))   # Brazil: a port per hole
+        res[on] = ([m for _, m in SIM.logs if m.startswith("NATMAP")], acks,
+                   {h: dict(v) for h, v in mod.HOST_EXT.items()}, {h: dict(v) for h, v in mod.HOST_TRAFFIC.items()})
+    lines, acks_on, ext_on, tr_on = res[True]
+    off_lines, acks_off, ext_off, tr_off = res[False]
+    one = [m for m in lines if "STRIDERSTROKE" in m and "-> one port" in m and "35990" in m]
+    per = [m for m in lines if "ANDROID-DOR" in m and "-> per-hole ports" in m and "45002:52824" in m]
+    chg = [m for m in lines if "ANDROID-DOR" in m and "hole 45002 now from port 64201 (was 52824" in m]
+    same = acks_on == acks_off and ext_on == ext_off and tr_on == tr_off
+    ok = (len(one) == 1 and len(per) == 1 and len(chg) == 1 and len(lines) == 3 and not off_lines and same) if new else True
+    return ok, (f"NATMAP lines {len(lines)} (want 3): one-port {len(one)}, per-hole {len(per)}, port change {len(chg)}; "
+                f"lines with it off {len(off_lines)}; ACKs and learned ports same on/off: {same}"
+                + "".join(f"\n      e.g. {m[:200]}" for m in lines[:3]))
+
+
+SCENARIOS.append(sc_natmap_log)
+
+COOL_IP = "203.0.113.97"
+
+
+def _start_mod(on):
+    """Relay state at 2026-11-29 17:12:59.1 (ANDROID-DOR host, strict, Orphanage revenge start)."""
+    global SIM
+    SIM = Sim()
+    mod = load_relay()
+    mod.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod.time.monotonic = lambda: SIM.t
+    mod.START_LOG = on
+    mod.START_WATCH.clear()
+    mod.START_ANS.clear()
+    mod.NAT_NAMES[HOST] = "ANDROID-DOR"
+    mod.RELAY_MAP.clear()
+    mod.RELAY_MAP[DORIAN] = {"host": HOST, "user": "DORIAN_D"}
+    mod.RELAY_MAP[COOL_IP] = {"host": HOST, "user": "COOLDOR"}
+    t = SIM.t = 7000.0
+    s = FakeSock(3658, lambda *a: None)
+    d72, d73, c71, c72 = (DORIAN, 10072), (DORIAN, 10073), (COOL_IP, 10071), (COOL_IP, 10072)
+    mod.RELAY_HOSTS[HOST] = {"joiner": d72, "eps": {d72: (s, t - 0.1), d73: (s, t - 0.1), c71: (s, t - 0.2), c72: (s, t - 0.1)},
+                             "src": {d72: 45006, d73: 45003, c71: 45010, c72: 45011},
+                             "held": {(d73, 45003): [t - 70.0, 150]}}
+    mod.HOST_DATA[HOST] = {45006: t - 0.1, 45010: t - 0.2, 45011: t - 0.3, 45003: t - 415.0}
+    # COOLDOR's 10072 got its first host packet 1.7 s before the start, after waiting 59 s (AGE line 17:12:57.7)
+    mod.start_track({"ep": c72, "t0": t - 1.7 - 59.2}, t - 1.7, "answered")
+    mod.start_track({"ep": d72, "t0": t - 140.0}, t - 139.8, "answered")
+    return mod, t
+
+
+def sc_start_log(new):
+    """2026-11-29 - START and LEAVE lines (log only, SCCT_RELAY_START_LOG). Replays the Orphanage revenge start
+    (ANDROID-DOR host, strict, 17:12:59): COOLDOR's link answered only 1.7 s before the start after a 59 s wait,
+    DORIAN_D's held 70 s with no path; DORIAN_D's console left 11 s later (LEAVE: likely lost connection) and a player
+    whose links were all answered leaving says 'back-out or host kick'. A host with no relayed players gets no line, and
+    with the flag off the round_start message logs nothing (not even 'unknown op') and changes no relay state."""
+    import json as _json
+    msg = _json.dumps({"op": "round_start", "host": HOST, "room": "105", "match": "25", "map": "Orphanage",
+                       "user": "ANDROID-DOR"}).encode()
+    mod, t = _start_mod(True)
+    before = repr(sorted(mod.RELAY_HOSTS[HOST].items(), key=str)) + repr(sorted(mod.RELAY_MAP.items()))
+    mod.relay_control(msg, ("127.0.0.1", 1))
+    after = repr(sorted(mod.RELAY_HOSTS[HOST].items(), key=str)) + repr(sorted(mod.RELAY_MAP.items()))
+    SIM.t = t + 10.9
+    mod.relay_control(_json.dumps({"op": "reset_joiner", "joiner": DORIAN, "why": "GROUP_LEAVE room 105",
+                                   "user": "DORIAN_D"}).encode(), ("127.0.0.1", 1))
+    L = [m for _, m in SIM.logs]
+    starts = [m for m in L if m.startswith("START: ")]
+    st_ok = [m for m in starts if "room 105 match 25 (Orphanage)" in m and "COOLDOR LATE" in m
+             and "answered only 1.7s before the start, after a 59s wait" in m and "DORIAN_D NOT READY" in m
+             and "10073 held 70s on 45003" in m]
+    lost = [m for m in L if m.startswith("LEAVE: DORIAN_D left room 105 10.9s") and "likely lost connection" in m]
+    unchanged = before == after
+
+    mod2, t2 = _start_mod(True)              # a clean start: every link answered long ago; then a back-out
+    mod2.RELAY_HOSTS[HOST]["held"] = {}
+    mod2.HOST_DATA[HOST][45003] = t2 - 0.1
+    mod2.START_ANS.clear()
+    mod2.relay_control(msg, ("127.0.0.1", 1))
+    SIM.t = t2 + 5.0
+    mod2.relay_control(_json.dumps({"op": "reset_joiner", "joiner": COOL_IP, "why": "GROUP_LEAVE room 105",
+                                    "user": "COOLDOR"}).encode(), ("127.0.0.1", 1))
+    L2 = [m for _, m in SIM.logs]
+    clean = [m for m in L2 if m.startswith("START: ") and "COOLDOR ready" in m and "DORIAN_D ready" in m]
+    backout = [m for m in L2 if m.startswith("LEAVE: COOLDOR") and "back-out or a host kick" in m]
+    SIM.t = t2 + 40.0                        # a leave long after the start: no LEAVE line
+    mod2.relay_control(_json.dumps({"op": "reset_joiner", "joiner": DORIAN, "why": "GROUP_LEAVE room 105",
+                                    "user": "DORIAN_D"}).encode(), ("127.0.0.1", 1))
+    late = [m for _, m in SIM.logs if m.startswith("LEAVE: DORIAN_D")]
+
+    mod3, t3 = _start_mod(True)              # nobody relayed to this host: nothing to say
+    mod3.RELAY_MAP.clear()
+    mod3.relay_control(msg, ("127.0.0.1", 1))
+    nobody = [m for _, m in SIM.logs if m.startswith("START")]
+
+    mod4, t4 = _start_mod(False)
+    b4 = repr(sorted(mod4.RELAY_HOSTS[HOST].items(), key=str))
+    mod4.relay_control(msg, ("127.0.0.1", 1))
+    SIM.t = t4 + 10.9
+    mod4.relay_control(_json.dumps({"op": "reset_joiner", "joiner": DORIAN, "why": "GROUP_LEAVE room 105",
+                                    "user": "DORIAN_D"}).encode(), ("127.0.0.1", 1))
+    off = [m for _, m in SIM.logs if m.startswith(("START", "LEAVE", "RELAY ctrl: unknown"))]
+    ok = (len(starts) == 1 and bool(st_ok) and bool(lost) and unchanged and bool(clean) and bool(backout)
+          and not late and not nobody and not off) if new else True
+    return ok, (f"START matched {bool(st_ok)}, LEAVE lost-connection {bool(lost)}, clean start {bool(clean)}, back-out "
+                f"{bool(backout)}, leave after 40s silent {not late}, no relayed players silent {not nobody}, lines with it "
+                f"off {len(off)}, relay state unchanged by round_start {unchanged}"
+                + (f"\n      e.g. {starts[0][:260]}" if starts else "") + (f"\n      e.g. {lost[0][:200]}" if lost else ""))
+
+
+SCENARIOS.append(sc_start_log)
+
+
+def sc_start_natmap_routing_unchanged(new):
+    """2026-11-29 - Safety for NATMAP/START/LEAVE: a strict-host room (three joiners, six map changes, the lobby
+    server's round_start at every change, a leave and a rejoin) run with both flags on and with both off must route
+    exactly the same: every relay log line other than NATMAP/START/LEAVE identical, and the same replies to joiners."""
+    import json as _json
+
+    def run(on):
+        w = World(True, poison=True, pool=1)
+        w.mod.NATMAP_LOG = on
+        w.mod.START_LOG = on
+        w.mod.NATMAP.clear(); w.mod.START_WATCH.clear(); w.mod.START_ANS.clear()
+        ps = [Player(w, ANDROID, "ANDROID-DOR", "105", 62000), Player(w, DORIAN, "DORIAN_D", "105", 20000),
+              Player(w, THIRD, "Wickedness", "105", 30000)]
+        ps[0].join(30.0); ps[1].join(60.0); ps[2].join(61.0)
+        for k in range(6):
+            t = 300.0 + 150.0 * k
+            w.host_load(t - 4.0, t - 0.5)
+            SIM.at(BASE + t + 1.0, lambda k=k: w.mod.relay_control(_json.dumps({"op": "round_start", "host": HOST,
+                   "room": "105", "match": str(k), "map": "Station"}).encode(), ("127.0.0.1", 1)))
+            for i, p in enumerate(ps):
+                p.game_link(t + 0.2 * i, t + 110.0, 40000 + 100 * i + k % 3)
+        ps[1].leave(560.0)
+        ps[1].join(575.0)
+        w.sim.run_until(BASE + 300.0 + 150.0 * 6, w.mod)
+        logs = [m for _, m in SIM.logs if not m.startswith(("NATMAP", "START", "LEAVE"))]
+        new_lines = [m for _, m in SIM.logs if m.startswith(("START", "LEAVE"))]
+        return logs, dict(w.got), [x for p in ps for x in p.waits()], new_lines
+
+    on_logs, on_got, on_waits, on_new = run(True)
+    off_logs, off_got, off_waits, off_new = run(False)
+    same = on_logs == off_logs and on_got == off_got and on_waits == off_waits
+    ok = (same and len(on_new) >= 6 and not off_new) if new else True
+    diff = next((i for i, (a, b) in enumerate(zip(on_logs, off_logs)) if a != b), None)
+    return ok, (f"routing identical on/off: {same} ({len(on_logs)} relay lines, {sum(on_got.values())} packets to "
+                f"joiners); START/LEAVE lines with flags on {len(on_new)}, off {len(off_new)}"
+                + (f"; first difference at line {diff}" if diff is not None else ""))
+
+
+SCENARIOS.append(sc_start_natmap_routing_unchanged)
+
+
+FOURTH = "203.0.113.25"
+
+
+def _fair_handout_state(on, with_alt=True, warm_is_ping=False):
+    """Same moment as _fair_state (a hole kept warm for DORIAN_D's idle socket) but shaped so a real divert has
+    somewhere to go: hole 45007 is also open and idle, warm for nobody, when with_alt is True. with_alt=False
+    reproduces the exact historical case (the warm hole is the only reusable candidate), where the flag must change
+    nothing. warm_is_ping puts the host's current ping target on the warm hole itself, which must never be diverted
+    away from regardless of the flag."""
+    global SIM
+    SIM = Sim()
+    mod = load_relay()
+    mod.log = lambda m: SIM.logs.append((SIM.t, m))
+    mod.FAIR_HANDOUT = on
+    mod.FAIR_SHADOW = False
+    mod.FAIR_WARM_FOR.clear(); mod.FAIR_TAKEN.clear()
+    mod.HOLD_MODE = "off"
+    mod.RELAY_HOLES = list(range(45001, 45013))
+    t = 5000.0
+    c = Clt()
+    c.hole_target = 45001 if warm_is_ping else 45012
+    c.hole_last = t - 13
+    c.last_seen = t
+    mod.CLIENTS.append(c)
+    owner = (DORIAN, 10072)
+    traffic = {45001: t - 13}
+    hdata = {45001: t - 820}
+    eps = {owner: (None, t - 821)}
+    src = {owner: 45001}
+    if with_alt:
+        other = (THIRD, 10071)
+        traffic[45007] = t - 40          # host sent there 40s ago: within HOLE_REUSE_S (50s), still "open"
+        hdata[45007] = t - 20            # last host data 20s ago: past REUSE_OTHER_QUIET_S (15s), so not "still talking"
+        eps[other] = (None, t - 20)      # that occupant quiet 20s: past OWNER_PAUSE_S (15s), so idle
+        src[other] = 45007
+    mod.HOST_TRAFFIC[HOST] = traffic
+    mod.HOST_DATA[HOST] = hdata
+    hv = {"joiner": (FOURTH, 10071), "sock": None, "rx": 0, "tx": 0, "last": t, "first": t - 3000,
+          "eps": eps, "src": src}
+    mod.RELAY_HOSTS[HOST] = hv
+    mod.RELAY_MAP[DORIAN] = {"host": HOST, "user": "DORIAN_D"}
+    mod.fair_warm_steer(HOST, 45001, owner, t - 20)
+    taker = (FOURTH, 10072)
+    port = mod.pick_hole_port(hv, taker, t, None, HOST)
+    return port, [m for _, m in SIM.logs], dict(hv["src"])
+
+
+def sc_fair_handout_diverts(new):
+    """Fair handout, real divert available. Same warm-hole moment as the FAIR shadow scenario, but with a second open,
+    idle hole (45007) free and warm for nobody. With SCCT_RELAY_FAIR_HANDOUT on, the new link must land on 45007 and
+    DORIAN_D's warm hole 45001 must stay assigned to DORIAN_D untouched, with a 'FAIR HANDOUT' line; with it off, the
+    new link takes 45001 and DORIAN_D's entry is dropped, same as before this feature existed."""
+    port_on, logs_on, src_on = _fair_handout_state(True, with_alt=True)
+    port_off, logs_off, src_off = _fair_handout_state(False, with_alt=True)
+    handout_lines = [m for m in logs_on if m.startswith("FAIR HANDOUT:")]
+    off_handout_lines = [m for m in logs_off if m.startswith("FAIR HANDOUT:")]
+    owner_kept = src_on.get((DORIAN, 10072)) == 45001
+    owner_bumped = (DORIAN, 10072) not in src_off
+    ok = (port_on == 45007 and port_off == 45001 and bool(handout_lines) and not off_handout_lines
+          and owner_kept and owner_bumped) if new else True
+    return ok, (f"on -> hole {port_on} (want 45007), owner kept its hole: {owner_kept}, HANDOUT lines {len(handout_lines)}; "
+                f"off -> hole {port_off} (want 45001, old behaviour), owner bumped: {owner_bumped}, HANDOUT lines off {len(off_handout_lines)}"
+                + (f"\n      e.g. {handout_lines[0][:230]}" if handout_lines else ""))
+
+
+SCENARIOS.append(sc_fair_handout_diverts)
+
+
+def sc_fair_handout_no_alt_unchanged(new):
+    """Fair handout, no alternative (the exact 2026-11-19 STRIDERSTROKE moment: 45001 is the only reusable candidate).
+    The flag must make no difference at all here - same hole chosen, same log lines, no 'FAIR HANDOUT' line - because
+    there is nowhere safe to divert the new link to. This is the historical case the feature was designed around, and
+    it must reproduce the pre-feature outcome exactly."""
+    port_on, logs_on, src_on = _fair_handout_state(True, with_alt=False)
+    port_off, logs_off, src_off = _fair_handout_state(False, with_alt=False)
+    same_port = port_on == port_off == 45001
+    same_logs = logs_on == logs_off
+    no_handout = not any(m.startswith("FAIR HANDOUT:") for m in logs_on)
+    ok = same_port and same_logs and no_handout if new else True
+    return ok, (f"same hole chosen on/off: {same_port} (45001); identical logs: {same_logs}; no HANDOUT line "
+                f"when there is no alternative: {no_handout}")
+
+
+SCENARIOS.append(sc_fair_handout_no_alt_unchanged)
+
+
+def sc_fair_handout_never_diverts_ping_target(new):
+    """Fair handout never diverts away from the hole the host is actively pinging, even if that hole is warm for
+    someone else and a same-quality alternative exists - that hole is the fastest path regardless of warmth, so
+    taking it is still correct. With warm_is_ping=True, 45001 (warm for DORIAN_D) is also the host's current ping
+    target; the flag must choose 45001 either way, with no 'FAIR HANDOUT' line."""
+    port_on, logs_on, _ = _fair_handout_state(True, with_alt=True, warm_is_ping=True)
+    port_off, logs_off, _ = _fair_handout_state(False, with_alt=True, warm_is_ping=True)
+    no_handout = not any(m.startswith("FAIR HANDOUT:") for m in logs_on)
+    ok = port_on == port_off == 45001 and no_handout if new else True
+    return ok, f"on -> hole {port_on}, off -> hole {port_off} (both want 45001, the ping target); no HANDOUT line: {no_handout}"
+
+
+SCENARIOS.append(sc_fair_handout_never_diverts_ping_target)
+
+
+def sc_fair_handout_ordinary_session_unchanged(new):
+    """Fair handout across a realistic multi-joiner, multi-map-load session (no scripted warm-hole conflict between
+    two different players). Routing must be identical whether SCCT_RELAY_FAIR_HANDOUT is on or off, and no 'FAIR
+    HANDOUT' line should appear, proving the feature is inert outside the exact scenario it targets."""
+    orig = World.__init__
+
+    def mk(flag):
+        def init(self, *a, **k):
+            orig(self, *a, **k)
+            self.mod.FAIR_HANDOUT = flag
+            self.mod.FAIR_SHADOW = False
+            self.mod.FAIR_WARM_FOR.clear(); self.mod.FAIR_TAKEN.clear()
+        return init
+
+    World.__init__ = mk(True)
+    try:
+        w1, l1 = _fail_world(True)
+    finally:
+        World.__init__ = orig
+    World.__init__ = mk(False)
+    try:
+        w0, l0 = _fail_world(True)
+    finally:
+        World.__init__ = orig
+    st = lambda L: [(t, m) for t, m in _routing_lines(L) if not m.startswith("FAIR")]
+    same_run = st(l1) == st(l0) and w1.deliveries == w0.deliveries
+    handout_lines = [m for _, m in l1 if m.startswith("FAIR HANDOUT:")]
+    ok = same_run and not handout_lines if new else True
+    return ok, f"whole session identical on/off: {same_run} ({w1.deliveries} deliveries); HANDOUT lines seen: {len(handout_lines)}"
+
+
+SCENARIOS.append(sc_fair_handout_ordinary_session_unchanged)
+
+
 def main():
     allok = True
     for sc in SCENARIOS:

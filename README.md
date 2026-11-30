@@ -324,6 +324,9 @@ Optional friend settings (defaults work; change only when testing):
 | `SCCT_RELAY_ROUND_LOG=1` | log a `ROUND` line per round end: every room player's answer time, and any room leave in the next 20 s (log only) |
 | `SCCT_RELAY_HOST_LOG=1` | log a `HOST` line whenever a host's strict/open verdict changes, with the UPnP hint age if any (log only, alongside the `HOLD` lines) |
 | `SCCT_RELAY_REJOIN_LOG=1` | log a `REJOIN` line for a player who leaves a room and comes back within 3 min, capped at 4 tries (log only) |
+| `SCCT_RELAY_NATMAP_LOG=1` | log a `NATMAP` line per host: one public port for every hole, or a different port per hole (symmetric NAT), plus a line when a hole's port changes (log only) |
+| `SCCT_RELAY_START_LOG=1` | the lobby server tells the relay when a host starts a round; log a `START` line with each room player's links (ready / LATE / NOT READY) and a `LEAVE` line for a room leave within 30 s of it, lost connection vs back-out/kick (log only, both servers) |
+| `SCCT_ROOMINFO_LOG=1` | lobby server: log a `ROOMINFO` line when the host changes any of the room info's first 4 bytes (log only) |
 | `SCCT_KICKBAN=1` | remember bans per room and refuse banned players at join; `0` turns this off |
 | `SCCT_BAN_JOIN_REASON=7` | refusal code a banned player gets (7 = room full, 1 = no longer available) |
 
