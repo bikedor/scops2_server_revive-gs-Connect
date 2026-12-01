@@ -184,6 +184,7 @@ def handle_ping(data: bytes, addr: tuple[str, int], now: float, nat_port: int = 
             pass
     msg, _ = nat_reply(r["msg"], gsm.NAT_MSG.ADDRESS, utils.ipv4_to_u32_be(rep_ip), addr[1])
     out = bytes(srp.SRPResponse(None, clt, msg))
+    srp_sent(clt, out, now, f"ADDRESS socket {r['sock']}")
     log(f"  -> ADDRESS socket={r['sock']} {rep_ip}:{addr[1]} ({len(out)} bytes) to {clt.addr}:{clt.port}" + (f" (observed {addr[0]})" if rep_ip != addr[0] else ""))
     packets = [(out, (clt.addr, clt.port))]
     if str(r["sock"]) == "1" and not r.get("extra") and RELAY_HOLES:
@@ -226,6 +227,8 @@ def handle_segment(data: bytes, addr: tuple[str, int], now: float, nat_port: int
         log(f"  added client {clt.addr}:{clt.port}")
     if clt is not None:
         clt.last_seen = now
+        if not srp.SRPHeaderFlags.SYN.name in flags:
+            srp_acked(clt, hdr.ack, now)
     if req.segment.window and clt is not None:
         out = bytes(srp.SRPResponse(req, clt))
         packets.append((out, addr))
@@ -256,6 +259,7 @@ def handle_segment(data: bytes, addr: tuple[str, int], now: float, nat_port: int
             nr, pid = nat_reply(m, gsm.NAT_MSG.PORT_ID, 0, nat_port, pick_id=True)
             clt.reqs[pid] = {"msg": m, "sock": sock, "pending": True, "t": now}
             out = bytes(srp.SRPResponse(req, clt, nr))
+            srp_sent(clt, out, now, f"PORT_ID socket {sock}")
             packets.append((out, addr))
             log(f"  NAT request socket={sock}: {m.dl}")
             log(f"  -> PORT_ID socket={sock} ping_id={pid:#010x} port={nat_port} ({len(out)} bytes)")
@@ -1712,7 +1716,7 @@ def reset_joiner(j: str, why: str) -> None:
 def _forget_ep(hv: dict, e) -> None:
     """Drop everything the relay knows about one joiner endpoint in one host flow; its next packet is a new link."""
     hv["eps"].pop(e, None)
-    for k in ("src", "slot", "ep_rx", "hports", "src_logged", "first_seen", "leaving", "conn", "silence"):
+    for k in ("src", "slot", "ep_rx", "hports", "src_logged", "first_seen", "leaving", "conn", "silence", "thold"):
         hv.get(k, {}).pop(e, None)
     hv.get("probe", set()).discard(e)
     hv.get("returned", set()).discard(e)
@@ -1744,6 +1748,165 @@ def forget_idle_links(j: str, now: float, why: str) -> None:
         if gone:
             log(f"RELAY host {h}: {why}: {len(gone)} idle link(s) of {_who(j)} forgotten "
                 f"({', '.join(str(e[1]) for e in gone)}), so the join starts on one fresh hole")
+
+
+# ---- Steer resend (SCCT_RELAY_STEER_RESEND, default OFF) ----
+# The console takes the server's SRP data segments (steers = PORT_ID, ADDRESS replies) strictly in order and acks the
+# last one it took. 2026-11-30 23:20:39: steer #82 (seg 0x0a) never reached COOLDOR's PC (missing from his capture);
+# the console then ignored #83-#90 (0x0b..) and never acked again, the server never resent, so his ping stayed on one
+# hole for 4 min and at the Mount Hospital revenge swap both players' links waited 61 s on unpinged holes and were
+# dropped. Tracking is always on (log only: 'STEER STALLED' when a segment stays unacked STEER_STALL_S); with
+# STEER_RESEND=1 every unacked segment is sent again (same bytes, in order) after STEER_RESEND_S, then every
+# STEER_RESEND_SLOW_S, until the console acks it. A duplicate the console already has is ignored and re-acked.
+STEER_RESEND = _env_on("SCCT_RELAY_STEER_RESEND", "0")
+STEER_RESEND_S = float(os.environ.get("SCCT_RELAY_STEER_RESEND_S", "2"))
+STEER_RESEND_SLOW_S = float(os.environ.get("SCCT_RELAY_STEER_RESEND_SLOW_S", "10"))
+STEER_RESEND_FAST_N = int(os.environ.get("SCCT_RELAY_STEER_RESEND_FAST_N", "10"))     # fast tries before slowing down
+STEER_STALL_S = float(os.environ.get("SCCT_RELAY_STEER_STALL_S", "20"))
+STEER_MAX_UNACKED = 8          # seg numbers wrap at 20: never resend more than the newest 8 (older ones could alias)
+STEER_GIVEUP_S = float(os.environ.get("SCCT_RELAY_STEER_GIVEUP_S", "60"))  # stop resending a segment after this
+STEER_STATS = {"tracked": 0, "acked": 0, "resends": 0, "recovered": 0, "stalls": 0}
+
+
+def srp_sent(clt, out: bytes, now: float, what: str) -> None:
+    """Remember a data segment just sent to clt (its seg is the one SRPResponse just used)."""
+    try:
+        seg = (clt.segment_id - 1) % srp.SRP_SEGMENT_WRAP
+    except Exception:
+        return
+    q = clt.__dict__.setdefault("srp_unacked", [])
+    q.append({"seg": seg, "out": out, "t0": now, "t": now, "n": 0, "what": what})
+    STEER_STATS["tracked"] += 1
+
+
+def srp_acked(clt, ack: int, now: float) -> None:
+    """The console acks the last data segment it took, in order: drop everything up to it."""
+    q = clt.__dict__.get("srp_unacked")
+    if not q:
+        return
+    half = srp.SRP_SEGMENT_WRAP // 2
+    keep = []
+    for e in q:
+        if (ack - e["seg"]) % srp.SRP_SEGMENT_WRAP < half:
+            STEER_STATS["acked"] += 1
+            if e["n"]:
+                STEER_STATS["recovered"] += 1
+                log(f"SRP resend: {clt.addr} acked seg {e['seg']:#x} ({e['what']}) after {e['n']} resend(s), "
+                    f"{now - e['t0']:.1f}s after it was first sent")
+        else:
+            keep.append(e)
+    clt.srp_unacked = keep
+    if not keep:
+        clt.__dict__.pop("srp_stall_logged", None)
+
+
+def srp_resend_tick(clt, now: float) -> None:
+    q = clt.__dict__.get("srp_unacked")
+    if not q:
+        return
+    first = q[0]
+    if now - first["t0"] >= STEER_STALL_S and not clt.__dict__.get("srp_stall_logged"):
+        clt.srp_stall_logged = True
+        STEER_STATS["stalls"] += 1
+        log(f"STEER STALLED: {clt.addr} has not acked seg {first['seg']:#x} ({first['what']}) for {now - first['t0']:.0f}s; "
+            f"{len(q)} segment(s) waiting; its ping stays on the last hole it took" +
+            ("" if STEER_RESEND else " (resend is off: SCCT_RELAY_STEER_RESEND=0)"))
+    old = [e for e in q if now - e["t0"] > STEER_GIVEUP_S]
+    if len(q) > STEER_MAX_UNACKED or old:
+        drop = max(len(q) - STEER_MAX_UNACKED, len(old))
+        if STEER_RESEND and drop:
+            log(f"SRP resend: {clt.addr} gave up on {drop} segment(s) from seg {q[0]['seg']:#x} ({q[0]['what']}): "
+                f"never acked in {now - q[0]['t0']:.0f}s")
+        del q[:drop]
+        if not q:
+            return
+        first = q[0]
+    if not STEER_RESEND:
+        return
+    gap = STEER_RESEND_S if first["n"] < STEER_RESEND_FAST_N else STEER_RESEND_SLOW_S
+    if now - first["t"] < gap:
+        return
+    for e in q:                                     # in order: the console drops anything after a gap
+        try:
+            NAT_MAIN_SOCK.sendto(e["out"], (clt.addr, clt.port))
+        except Exception as ex:
+            log(f"SRP resend failed for {clt.addr}: {ex!r}")
+            return
+        e["t"] = now
+        e["n"] += 1
+        STEER_STATS["resends"] += 1
+    if first["n"] in (1, 3) or first["n"] % 10 == 0:
+        log(f"SRP resend: {clt.addr} seg {first['seg']:#x} ({first['what']}) unacked {now - first['t0']:.1f}s - "
+            f"sent again with {len(q) - 1} later segment(s) (try {first['n']})")
+
+
+def transition_hold(hv: dict, host: str, ep, hole: int, now: float) -> bool:
+    """See TRANSITION_HOLD. True = do not forward this packet of ep yet."""
+    th = hv.setdefault("thold", {})
+    rec = th.get(ep)
+    hd = HOST_DATA.get(host, {})
+    conn = hv.get("conn", {}).get(ep)
+    if rec is not None and conn is not None and conn["start"] > rec["t0"]:
+        th.pop(ep, None)                    # the held link stopped and this is a new connection of that socket: start over
+        rec = None
+    if rec is None:
+        if conn is None or conn["n"] != 1 or HOLD_MODE == "off" or hold_state(host) != "strict":
+            return False                    # only the first packet of a new connection, only on a strict host
+        if hole_cold(host, hole, now):
+            return False                    # cold hole: the strict hold already waits for the host's ping (the case that
+                                            # never dropped anyone); only a link the host would answer at once is at risk
+        if now - hv.get("host_active_since", -1e9) < TRANSITION_HOLD_AFTER_LOAD_S:
+            return False                    # the host just came back from a freeze: the next one is a round away
+        if now - (RELAY_MAP.get(ep[0]) or {}).get("t", -1e9) < TRANSITION_HOLD_JOIN_S:
+            return False                    # part of a join (JOIN_ROOM a few seconds ago): never delay a join
+        src = hv.get("src", {})
+        sib = None
+        for e, (_s, t) in hv["eps"].items():
+            if e == ep or e[0] != ep[0] or now - t > LINK_IDLE_S or e in hv.get("leaving", {}) or e in th:
+                continue
+            ce, p = hv.get("conn", {}).get(e), src.get(e)
+            if ce is None or p is None or now - ce["start"] < TRANSITION_HOLD_SIBLING_S or (e, p) in hv.get("held", {}):
+                continue
+            if hd.get(p, -1e9) < ce["start"] or now - hd.get(p, -1e9) > TRANSITION_HOLD_LIVE_S:
+                continue                    # the host is not answering that link right now: not in game with it (e.g. a
+                                            # revenge swap where every old link already died - holding would only delay)
+            sib = e
+            break
+        if sib is None:
+            return False
+        th[ep] = rec = {"t0": now, "n": 0, "sib": sib, "freeze": None}
+        TRANSITION_STATS["held"] += 1
+        log(f"TRANSITION HOLD: {_who(ep[0])}:{ep[1]} new link while {sib[0]}:{sib[1]} is in game with host {host} - held")
+        age_note(host, ep, now, "transition hold")
+    last = max(hd.values(), default=-1e9)
+    frozen = now - last >= TRANSITION_HOLD_FREEZE_S
+    why = None
+    if frozen:
+        if rec["freeze"] is None:
+            rec["freeze"] = last            # the host's last game data before this gap
+    elif rec["freeze"] is not None:
+        if hv.get("host_active_since", -1e9) > rec["freeze"]:
+            why, kind = f"host back from a {hv['host_active_since'] - rec['freeze']:.1f}s freeze", "after_freeze"
+        else:
+            rec["freeze"] = None            # a short lull (<2 s), not a map load: keep waiting from t0
+    sib_t = hv["eps"].get(rec["sib"], (None, -1e9))[1]
+    if why is None and now - sib_t > TRANSITION_HOLD_LIVE_S:
+        why, kind = f"its other link {rec['sib'][1]} stopped sending", "sib_gone"   # nothing left to protect
+    if why is None and now - rec["t0"] >= TRANSITION_HOLD_MAX_S:
+        why, kind = f"cap {TRANSITION_HOLD_MAX_S:.0f}s" + (" (host still frozen)" if frozen else ""), "cap"
+    if why is None and rec["freeze"] is None and not frozen and now - rec["t0"] >= TRANSITION_HOLD_WAIT_S:
+        why, kind = f"no freeze within {TRANSITION_HOLD_WAIT_S:.0f}s", "no_freeze"
+    if why is None:
+        rec["n"] += 1
+        return True
+    th.pop(ep, None)
+    TRANSITION_STATS[kind] += 1
+    c = hv.get("conn", {}).get(ep)
+    if c is not None:
+        c["start"] = now                    # the no-reply clock starts now: nothing of this link reached the host before
+    log(f"TRANSITION HOLD: {_who(ep[0])}:{ep[1]} goes through after {now - rec['t0']:.1f}s ({why}; {rec['n']} packets held)")
+    age_note(host, ep, now, f"transition hold released ({kind})")
+    return False
 
 
 def relay_from_joiner(sock: socket.socket, data: bytes, addr: tuple[str, int], now: float) -> None:
@@ -1809,6 +1972,8 @@ def relay_from_joiner(sock: socket.socket, data: bytes, addr: tuple[str, int], n
             if SHADOW and (host, addr) in AGE_PENDING:
                 shadow_link(hv, AGE_PENDING[(host, addr)], now)
     hv.setdefault("ep_rx", {})[addr] = hv.setdefault("ep_rx", {}).get(addr, 0) + 1
+    if RELAY_HOLES and TRANSITION_HOLD and transition_hold(hv, host, addr, src_port, now):
+        return
     if RELAY_HOLES and HOLD_MODE != "off":
         held = hv.setdefault("held", {})
         key = (addr, src_port)
@@ -2509,6 +2674,37 @@ JOIN_COLLISION_LOG = _env_on("SCCT_RELAY_JOIN_COLLISION_LOG", "1")
 JOIN_COLLISION_WINDOW_S = float(os.environ.get("SCCT_RELAY_JOIN_COLLISION_WINDOW_S", "5"))   # how close counts as a collision
 JOIN_RETRY_RESET_S = float(os.environ.get("SCCT_RELAY_JOIN_RETRY_RESET_S", "60"))             # retry count resets after this much quiet
 JOIN_RECENT: dict = {}        # host -> [(ip, port, time, hole, cold, attempt)], pruned to JOIN_COLLISION_WINDOW_S
+# ---- Transition hold (SCCT_RELAY_TRANSITION_HOLD, default OFF; REAL: delays a link's first packets to the host) ----
+# 2026-11-30, COOLDOR (strict) hosting DORIAN_D and ANDROID-DOR: at every round transition each joiner's game opens one
+# more link to the host about 2.3 s before the host's game freezes for ~7 s to load (every host does this; median 7-9 s).
+# Normally that new link lands on a cold hole and is held until the host pings it, so its first answer comes after the
+# freeze (393 of 393 such links in the logs since 2026-11-21, nobody dropped). Four times that night the new link landed
+# on a hole the host was already pinging, the host answered it in 0.1 s, then froze mid-handshake: DORIAN_D's PS2 gave up
+# ~8.6 s after that first answer (6.3-6.5 s into the freeze, just before the host came back) and left the room - 4 of 4.
+# The host's game then kept the departed slot ~1 min and refused every rejoin ("The game is no longer available").
+# With this on, a NEW link (first packet of a new connection) is not forwarded at first when ALL of these hold:
+#   - the host is judged strict, and the link's hole is open (on a cold hole the strict hold already waits for the ping);
+#   - the same player has another link to this host, in game for >= TRANSITION_HOLD_SIBLING_S, that the host has
+#     answered within TRANSITION_HOLD_LIVE_S (so not a revenge swap where every old link already died);
+#   - the player's JOIN_ROOM is >= TRANSITION_HOLD_JOIN_S old (never a link that is part of the join itself);
+#   - the host did not just come back from a freeze (TRANSITION_HOLD_AFTER_LOAD_S): the next one is a round away.
+# It goes through as soon as the host is back from a freeze (data gap > 2 s) that ends after the hold began, or after
+# TRANSITION_HOLD_WAIT_S if no freeze has started by then, or when its other link stops sending, or at the latest after
+# TRANSITION_HOLD_MAX_S. Held links are ignored by the no-reply move and by hole steering (nothing of them was sent).
+# Tuned on the 2026-11-21..30 logs: protects all 4 drops and every round-transition link on an open hole (72); costs a
+# 5 s delay to ~57 links over 9 nights that were answered at once with no freeze after (mostly a rejoin loop).
+#   TRANSITION HOLD: DORIAN_D 1.2.3.4:10071 new link while 1.2.3.4:10073 is in game with host 5.6.7.8 - held
+#   TRANSITION HOLD: DORIAN_D 1.2.3.4:10071 goes through after 9.4s (host back from a 7.1s freeze; 47 packets held)
+TRANSITION_HOLD = _env_on("SCCT_RELAY_TRANSITION_HOLD", "0")
+
+TRANSITION_HOLD_JOIN_S = float(os.environ.get("SCCT_RELAY_TRANSITION_HOLD_JOIN_S", "12"))       # JOIN_ROOM this recent: skip
+TRANSITION_HOLD_SIBLING_S = float(os.environ.get("SCCT_RELAY_TRANSITION_HOLD_SIBLING_S", "8"))  # other link in game this long
+TRANSITION_HOLD_WAIT_S = float(os.environ.get("SCCT_RELAY_TRANSITION_HOLD_WAIT_S", "5"))        # no freeze by then: let it go
+TRANSITION_HOLD_FREEZE_S = float(os.environ.get("SCCT_RELAY_TRANSITION_HOLD_FREEZE_S", "1"))    # host data gap = frozen
+TRANSITION_HOLD_MAX_S = float(os.environ.get("SCCT_RELAY_TRANSITION_HOLD_MAX_S", "15"))         # never hold longer
+TRANSITION_HOLD_LIVE_S = float(os.environ.get("SCCT_RELAY_TRANSITION_HOLD_LIVE_S", "2"))        # other link answered/sending
+TRANSITION_HOLD_AFTER_LOAD_S = float(os.environ.get("SCCT_RELAY_TRANSITION_HOLD_AFTER_LOAD_S", "30"))  # host back this recently: skip
+TRANSITION_STATS = {"held": 0, "after_freeze": 0, "no_freeze": 0, "cap": 0, "sib_gone": 0}
 JOIN_RETRY_COUNT: dict = {}   # (host, ip) -> (count, last attempt time)
 _JOIN_COLLISION_ERR = []
 
@@ -3147,6 +3343,7 @@ def hole_steering(now: float) -> None:
     pool_tick(now)
     main = NAT_MAIN_SOCK
     for clt in list(CLIENTS):
+        srp_resend_tick(clt, now)
         msg = getattr(clt, "hole_msg", None)
         if msg is None:
             continue
@@ -3195,6 +3392,8 @@ def hole_steering(now: float) -> None:
                 for ep, port in hv.get("src", {}).items():
                     if ep not in hv["eps"] or now - hv["eps"][ep][1] > LINK_IDLE_S:
                         continue      # link not sending right now
+                    if ep in hv.get("thold", {}):
+                        continue      # transition hold: its packets are kept back on purpose, the hole is not dead
                     if port == clt.hole_target or hole_bad(clt.addr, port, now):
                         continue      # already the ping target (or a hole that does not work for this host)
                     if strict and not relay_clean(clt.addr, port, now):
@@ -3259,7 +3458,9 @@ def hole_steering(now: float) -> None:
         try:
             xr, xpid = nat_reply(msg, gsm.NAT_MSG.PORT_ID, 0, target, pick_id=True)
             clt.reqs[xpid] = {"msg": msg, "sock": "1", "pending": True, "extra": True, "port": target, "ts": now}
-            main.sendto(bytes(srp.SRPResponse(None, clt, xr)), (clt.addr, clt.port))
+            xout = bytes(srp.SRPResponse(None, clt, xr))
+            main.sendto(xout, (clt.addr, clt.port))
+            srp_sent(clt, xout, now, f"steer #{clt.hole_count + 1} -> {target}")
             clt.hole_target = target
             clt.hole_last = now
             clt.hole_count += 1
@@ -3379,6 +3580,8 @@ def noreply_move(hv: dict, host: str, ep, now: float):
         return None
     if (ep, old) in hv.get("held", {}):
         return None                                  # held for the host's ping (strict NAT): nothing was sent, nothing to judge
+    if ep in hv.get("thold", {}):
+        return None                                  # transition hold: nothing was sent yet, nothing to judge
     hd = HOST_DATA.get(host, {})
     if hd.get(old, -1e9) >= c["start"]:
         return None                                  # the host has answered this connection: never move it
@@ -3837,6 +4040,14 @@ def main(argv=None) -> int:
             f"attempts on the same host land within {JOIN_COLLISION_WINDOW_S:.0f}s of each other: which got a warm/pinged "
             f"hole vs. a cold one, and which retry attempt each was" if JOIN_COLLISION_LOG and AGE_LOG
             else "on, but no lines (needs AGE LOG)" if JOIN_COLLISION_LOG else "off"))
+        log(f"  TRANSITION HOLD: " + (f"on - on a strict host, a player's new link on an open hole while another of its links "
+            f"has been in game >={TRANSITION_HOLD_SIBLING_S:.0f}s (not within {TRANSITION_HOLD_JOIN_S:.0f}s of a join or "
+            f"{TRANSITION_HOLD_AFTER_LOAD_S:.0f}s of a freeze) is held until the host is back from its map-load freeze (or "
+            f"{TRANSITION_HOLD_WAIT_S:.0f}s if none starts, {TRANSITION_HOLD_MAX_S:.0f}s at most); "
+            f"'TRANSITION HOLD' lines" if TRANSITION_HOLD else "off"))
+        log(f"  STEER RESEND: " + (f"on - an SRP segment (steer, PORT_ID, ADDRESS) the console has not acked is sent again "
+            f"after {STEER_RESEND_S:.0f}s ({STEER_RESEND_FAST_N}x), then every {STEER_RESEND_SLOW_S:.0f}s; 'SRP resend' and "
+            f"'STEER STALLED' lines" if STEER_RESEND else f"off ('STEER STALLED' lines still logged after {STEER_STALL_S:.0f}s)"))
         log(f"  RELAY GUARD: " + (f"on (log only, nothing dropped) - per-link peak packets/s and largest packet, 'would-limit' "
             f"lines above {GUARD_PPS} pkt/s or {GUARD_MAX_PKT} B, summary every {GUARD_SUMMARY_S:.0f}s, unmapped senders counted"
             if GUARD_LOG else "off"))

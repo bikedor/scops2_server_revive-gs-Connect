@@ -129,6 +129,17 @@ rem map load never counts as proof of open (whichever came first), and 2 clean a
 rem called open. It can only keep a host unknown/strict longer; strict detection, holds and the spare are unchanged.
 rem Turn on between sessions: set to 1 and restart the server.
 set SCCT_RELAY_OPEN_STRICT=1
+rem Transition hold (2026-11-30): at a round end / revenge swap / map-load return, a link that opens while the host is about to freeze
+rem (~7 s) is held until the host is back (~9 s), instead of being answered at once and then dropped. Joins are never held.
+rem Only acts once the host has been judged strict. Look for 'TRANSITION HOLD' lines in udp_45000_reply.log. 0 = off.
+set SCCT_RELAY_TRANSITION_HOLD=1
+rem 2026-11-30: count a host silence as the map-load freeze only after 4 s (2.3 s pre-load pauses released holds early),
+rem and wait up to 9 s for that freeze before letting a held link go. Remove both lines to go back to 1 / 5.
+set SCCT_RELAY_TRANSITION_HOLD_FREEZE_S=4
+set SCCT_RELAY_TRANSITION_HOLD_WAIT_S=9
+rem Steer resend (2026-12-01): a steer the host's console never acked is sent again after 2 s. 2026-11-30 23:20 one lost
+rem steer froze COOLDOR's hole steering for 4 min and dropped both players at the Mount Hospital revenge swap. 0 = off.
+set SCCT_RELAY_STEER_RESEND=1
 rem Relay guard (log only, nothing is dropped): per-link peak packets/s and largest packet, "GUARD would-limit" lines above
 rem the limits below, a "GUARD peaks" summary every 10 min, and a count of unmapped senders. Data for a possible flood limit.
 set SCCT_RELAY_GUARD_LOG=1
@@ -138,6 +149,11 @@ rem Fair-handout shadow (log only, nothing changes): 'FAIR shadow' lines when a 
 rem goes to another player's link, what the owner then got, and a 'FAIR summary' every 10 min. Data for a possible
 rem fair rule (warm holes only for the player they were warmed for).
 set SCCT_RELAY_FAIR_SHADOW=1
+rem Fair handout (REAL, 2026-11-29): when a hole kept warm for one player's idle link would otherwise go to a
+rem different player's new link, gives the new link a different open hole instead if one is just as good
+rem ('FAIR HANDOUT' lines). Never takes the hole the host is actively pinging right now. If no safe alternative
+rem exists, behaves exactly as before (0 = off).
+set SCCT_RELAY_FAIR_HANDOUT=1
 rem Fast resume flag (log only, nothing changes): 'FAST RESUME' when the host answers a player's long-quiet link
 rem within 1 s at a round end (before its map load), and a follow-up saying whether that player left the room in the
 rem next 20 s. On 2026-11-19 the only two such fast answers (SNAKE 00:36, IY0 23:46) were both followed by a drop.

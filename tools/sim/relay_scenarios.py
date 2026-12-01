@@ -99,6 +99,7 @@ class Clt:
         self.last_seen = 0.0
         self.reqs = {}
         self.warm_prev = False
+        self.segment_id = 0
 
 
 class World:
@@ -187,7 +188,7 @@ class World:
     def _ping_loop(self):
         t = SIM.t
         self.clt.last_seen = t                   # sockets 2-4 ping 45000 on the same cycle
-        port = self.clt.hole_target
+        port = self.c_port if getattr(self, "srp_on", False) else self.clt.hole_target
         if port is not None and not self.is_open(port) and t - self.poisoned.get(port, -1e9) < 30.0:
             self.lost_pings = getattr(self, "lost_pings", 0) + 1
             port = None                          # blocked by the entry the relay's early packets left: ping lost
@@ -201,7 +202,48 @@ class World:
         SIM.at(t + 25.0, self._ping_loop)
 
     def _steer_sent(self, port, data, dest):
-        pass                                     # SetPingPort: the next ping goes to clt.hole_target
+        if not getattr(self, "srp_on", False):
+            return                               # SetPingPort: the next ping goes to clt.hole_target
+        seg = data[2]
+        first = seg not in self.seg_port or self.seg_sent_at.get(seg, -1) < SIM.t - 30   # a new segment (not a resend)
+        if first:
+            reqs = [v for v in self.clt.reqs.values() if v.get("extra") and v.get("ts") == SIM.t]
+            self.seg_port[seg] = reqs[-1]["port"] if reqs else None
+            self.seg_sent_at[seg] = SIM.t
+            self.steer_n += 1
+            self.seg_steer[seg] = self.steer_n
+            self.sent_log.append((SIM.t, seg, self.seg_port[seg]))
+        n = self.tx_count.get((seg, self.seg_sent_at[seg]), 0)
+        self.tx_count[(seg, self.seg_sent_at[seg])] = n + 1
+        if self.srp_drop(self.steer_n if first else self.seg_steer.get(seg), n, SIM.t):
+            self.lost.append((SIM.t, seg, n))
+            return                               # lost between the server and the host's PC
+        SIM.at(SIM.t + 0.05, self._console_srp, seg)
+
+    def srp_model(self, drop):
+        """Console SRP receiver: takes data segments strictly in order, acks the last one taken, ignores anything
+        after a gap (as COOLDOR's console did 23:20:39-23:25, capture 2026-11-30). drop(steer_no, tx_no, t) -> lost?"""
+        mod = self.mod
+        def fake(req, clt, msg=None):
+            seg = clt.segment_id % mod.srp.SRP_SEGMENT_WRAP
+            clt.segment_id = (clt.segment_id + 1) % mod.srp.SRP_SEGMENT_WRAP
+            return b"SG" + bytes([seg])
+        mod.srp.SRPResponse = fake
+        self.srp_on, self.srp_drop = True, drop
+        self.c_exp, self.c_port = self.clt.segment_id, None
+        self.seg_port, self.seg_sent_at, self.seg_steer, self.tx_count = {}, {}, {}, {}
+        self.steer_n, self.lost, self.sent_log, self.taken = 0, [], [], []
+
+    def _console_srp(self, seg):
+        W = self.mod.srp.SRP_SEGMENT_WRAP
+        if seg == self.c_exp % W:
+            self.c_exp += 1
+            self.c_port = self.seg_port.get(seg, self.c_port)
+            self.taken.append((SIM.t, seg, self.c_port))
+            self.mod.srp_acked(self.clt, seg, SIM.t)
+        elif (self.c_exp - 1 - seg) % W < W // 2:
+            self.mod.srp_acked(self.clt, (self.c_exp - 1) % W, SIM.t)   # duplicate: re-ack the last one taken
+        # else: a gap - ignored, no ack (what the capture shows)
 
     def _relay_to_host(self, hole, data, dest):
         if hole in self.block_in:
@@ -1096,8 +1138,13 @@ def sc_age_log(new):
         return not age, f"AGE off: {len(age)} AGE lines"
     room = [m for m in age if "kind=resume" in m and "quiet=8" in m]
     android = [m for m in room if "ANDROID-DOR" in m]
+    # With SCCT_RELAY_TRANSITION_HOLD on, ANDROID-DOR's room link (back 1.5 s before the host's 7.5 s freeze, on an open
+    # spare) is held through the freeze on purpose, so its first answer comes after it instead of at 0.0 s.
+    th_on = os.environ.get("SCCT_RELAY_TRANSITION_HOLD", "0").strip().lower() not in ("0", "off", "false", "no", "")
+    fast = ("outcome=answered wait=0.0s" in android[0] if not th_on else
+            "transition hold" in android[0] and float(android[0].split("wait=")[1].split("s")[0]) <= 12.0) if android else False
     ok = (len(room) == 3 and len(android) == 1 and "host_data=88s" in android[0] and "cold=yes" in android[0]
-          and "ready spare" in android[0] and "outcome=answered wait=0.0s" in android[0])
+          and "ready spare" in android[0] and fast)
     return ok, (f"{len(age)} AGE lines, {len(room)} for the room links back after the swap; ANDROID-DOR: "
                 + (android[0].split("kind=", 1)[1] if android else "missing"))
 
@@ -2921,6 +2968,198 @@ def sc_join_collision_log(new):
 
 
 SCENARIOS.append(sc_join_collision_log)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Transition hold (SCCT_RELAY_TRANSITION_HOLD). 2026-11-30, COOLDOR (strict) hosting DORIAN_D: at a round transition the
+# joiner opens one more link ~2.3 s before the host freezes ~7 s to load. Landing on a hole the host was pinging, it was
+# answered at once, then the host froze mid-handshake and DORIAN_D's PS2 left ~8.6 s after that first answer (4 of 4).
+PS2_GIVEUP_S = 8.6      # DORIAN_D's PS2: first answer on the new link, then no handshake progress for this long = leaves
+
+
+def _th_world(on, both=False):
+    w = World(True, poison=True)
+    w.mod.HOLD_MODE = "on"                 # COOLDOR was judged strict all night
+    w.mod.TRANSITION_HOLD = on
+    d = Player(w, DORIAN, "DORIAN_D", "102", 20000)
+    d.join(30.0)
+    a = None
+    if both:
+        a = Player(w, ANDROID, "ANDROID-DOR", "102", 62000)
+        a.join(31.0)
+    return w, d, a
+
+
+def _th_case(on, lead, freeze, t=120.0, other_first=None, no_freeze=False):
+    """DORIAN_D in game since ~30 s; at t his PS2 opens a new link (10071); the host freezes from t+lead for `freeze` s.
+    other_first: ANDROID-DOR opens its own new link that many seconds before (takes the ready hole first)."""
+    w, d, a = _th_world(on, both=other_first is not None)
+    if other_first is not None:
+        a.game_link(t - other_first, t + 60, 6232)
+    d.game_link(t, t + 60, 10071)
+    if not no_freeze:
+        w.host_load(t + lead, t + lead + freeze)
+    w.sim.run_until(BASE + t + 60, w.mod)
+    rt = [x - BASE for x in w.reply_times.get(10071, ()) if x >= BASE + t]
+    fa = rt[0] - t if rt else None
+    fs, fe = lead, lead + freeze
+    answered_before_freeze = fa is not None and not no_freeze and fa < fs
+    ps2_left = answered_before_freeze and (fe - fa) > PS2_GIVEUP_S
+    sib_alive = d.answered_since(t + 59 - 0.5) if d.port else False
+    bad = w.lines("HOLE bad", "no reply on hole")
+    th = w.lines("TRANSITION HOLD")
+    return {"fa": fa, "before": answered_before_freeze, "left": ps2_left, "sib": sib_alive, "bad": bad, "th": th,
+            "moves": list(w.moves_after_answer), "hole": w.hole_of(10071) if False else None,
+            "why": [m for m in w.lines("joiner link") if ":10071 " in m][:1]}
+
+
+def _th_fmt(r):
+    if r["fa"] is None:
+        return "new link NEVER answered"
+    s = f"first answer {r['fa']:.1f}s after it opened"
+    s += " (BEFORE the freeze -> PS2 leaves)" if r["left"] else " (before the freeze)" if r["before"] else ""
+    return s
+
+
+TH_DROPS = [("17:25:05", 2.3, 7.1), ("17:43:32", 2.3, 7.6), ("17:45:17", 2.2, 6.9), ("17:47:50", 2.3, 7.1)]
+
+
+def sc_transition_hold_tonight(new):
+    """2026-11-30 - tonight's 4 drops replayed: a new link opened 2.2-2.3 s before a 6.9-7.6 s host freeze. Off (today's
+    relay): answered before the freeze and the PS2 leaves, as in the logs. On: held through the freeze, first answer
+    after the host is back, nothing marked bad or moved, the room link keeps being answered."""
+    out, ok = [], True
+    for label, lead, freeze in TH_DROPS:
+        off, on = _th_case(False, lead, freeze), _th_case(True, lead, freeze)
+        good_on = (on["fa"] is not None and on["fa"] >= lead + freeze and not on["left"] and not on["bad"]
+                   and not on["moves"] and on["sib"] and any("held" in m for m in on["th"]))
+        ok &= good_on and off["left"]       # the sim must reproduce the drop with it off, else it proves nothing
+        out.append(f"{label}: off {_th_fmt(off)}; on {_th_fmt(on)}")
+    return (ok if new else True), "\n      ".join(out)
+
+
+SCENARIOS.append(sc_transition_hold_tonight)
+
+
+def sc_transition_hold_survived_case(new):
+    """2026-11-30 17:41:17 - the pause DORIAN_D survived: ANDROID-DOR's new link took the ready hole first, DORIAN_D's
+    landed cold and was held until the host's ping (after the freeze). Must come out the same with the hold on."""
+    off, on = _th_case(False, 2.3, 7.1, other_first=0.5), _th_case(True, 2.3, 7.1, other_first=0.5)
+    ok = (off["fa"] is not None and not off["left"] and on["fa"] is not None and not on["left"] and not on["bad"]
+          and not on["moves"])
+    return (ok if new else True), f"off {_th_fmt(off)}; on {_th_fmt(on)}; hold lines on: {len(on['th'])}"
+
+
+SCENARIOS.append(sc_transition_hold_survived_case)
+
+
+def sc_transition_hold_no_freeze(new):
+    """A new link while in game with NO freeze after it (a mid-game reconnect): with the hold on it must still be
+    answered, after the short wait (TRANSITION_HOLD_WAIT_S), never marked bad or moved."""
+    off, on = _th_case(False, 0, 0, no_freeze=True), _th_case(True, 0, 0, no_freeze=True)
+    wait = on["fa"]
+    ok = (wait is not None and wait <= 5.0 + 1.0 and not on["bad"] and not on["moves"] and on["sib"]
+          and any("no freeze within" in m for m in on["th"]))
+    return (ok if new else True), f"off {_th_fmt(off)}; on {_th_fmt(on)}"
+
+
+SCENARIOS.append(sc_transition_hold_no_freeze)
+
+
+def sc_transition_hold_joins_untouched(new):
+    """Joins are never held: two players joining a strict host 1 s apart (sc_strict_nat_second_joiner) and the
+    leave/rejoin stress run give the same routing and the same join results with the hold on or off, and no
+    'TRANSITION HOLD' line."""
+    res = {}
+    for on in (False, True):
+        w = World(new, poison=True)
+        w.mod.TRANSITION_HOLD = on
+        a = Player(w, ANDROID, "ANDROID-DOR", "111", 62000)
+        b = Player(w, DORIAN, "DORIAN_D", "111", 20000)
+        a.join(30.0); b.join(31.0)
+        for k in range(4):
+            t = 130.0 + 60.0 * k
+            a.leave(t); a.join(t + 3.0)
+            b.leave(t + 25.0); b.join(t + 28.0)
+        w.sim.run_until(BASE + 420, w.mod)
+        res[on] = (_routing_lines(SIM.logs), list(w.deliveries), _joins_txt(a), _joins_txt(b), w.lines("TRANSITION HOLD"))
+    same = res[True][:4] == res[False][:4]
+    ok = same and not res[True][4]
+    return (ok if new else True), f"identical on/off: {same}; hold lines: {len(res[True][4])}; ANDROID-DOR {res[True][2]}; DORIAN_D {res[True][3]}"
+
+
+SCENARIOS.append(sc_transition_hold_joins_untouched)
+
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Lost steer (2026-11-30 23:20:39, Mount Hospital): one steer packet to COOLDOR never arrived; his console takes SRP
+# segments strictly in order, so it ignored every later steer and its ping stayed on one hole. 3 min later, at the
+# revenge swap, both players came back on holes he no longer pinged, waited 61 s and were dropped.
+def _lost_steer_case(new, drop, swap_t=420.0):
+    w = World(True, poison=True, pool=1)                    # as on the VPS: 1 spare
+    w.mod.HOLD_MODE = "on"                                  # COOLDOR judged strict
+    w.mod.STEER_RESEND = new
+    w.srp_model(drop)
+    d = Player(w, DORIAN, "DORIAN_D", "102", 20000)
+    a = Player(w, ANDROID, "ANDROID-DOR", "102", 62000)
+    d.join(30.0)
+    a.join(45.0)
+    d.game_link(120, 240, 10071)                            # round 1 on one socket, round 2 on the other
+    a.game_link(120.3, 240, 6232)
+    d.game_link(250, swap_t + 60, 10072)                    # round 2's links stay up through the swap
+    a.game_link(250.3, swap_t + 60, 6233)
+    d.game_link(swap_t, swap_t + 60, 10071)                 # revenge swap: the round-1 sockets come back after ~3 min
+    a.game_link(swap_t + 0.2, swap_t + 60, 6232)            # quiet, on their old holes (cold by now)
+    w.sim.run_until(BASE + swap_t + 70, w.mod)
+    def fa(port, t):
+        rt = [x - BASE for x in w.reply_times.get(port, ()) if x >= BASE + t]
+        return rt[0] - t if rt else None
+    res = {"d": fa(10071, swap_t), "a": fa(6232, swap_t + 0.2), "lost": len(w.lost), "steers": w.steer_n,
+           "stall": len(w.lines("STEER STALLED")), "resent": len([l for l in w.lines("SRP resend:") if "acked" in l]),
+           "bad": len(w.lines("HOLE bad"))}
+    return res
+
+
+def _ls_fmt(r):
+    f = lambda v: "NEVER (dropped)" if v is None else f"{v:.1f}s" + (" (dropped)" if v > 30 else "")
+    return (f"DORIAN_D {f(r['d'])}, ANDROID-DOR {f(r['a'])}; steers {r['steers']}, packets lost {r['lost']}, "
+            f"recovered by resend {r['resent']}, STEER STALLED lines {r['stall']}, holes marked bad {r['bad']}")
+
+
+LOST_STEER_CASES = [
+    ("one steer lost (tonight)", lambda n, tx, t: t >= BASE + 200 and n == _LS_FIRST.setdefault("k", n) and tx == 0),
+    ("steer and its first resend lost", lambda n, tx, t: t >= BASE + 200 and n == _LS_FIRST.setdefault("k", n) and tx <= 1),
+    ("two separate steers lost", lambda n, tx, t: tx == 0 and t >= BASE + 150 and n in _LS_PICK(n)),
+]
+_LS_FIRST = {}
+_LS_SEEN = []
+
+
+def _LS_PICK(n):
+    if n not in _LS_SEEN:
+        _LS_SEEN.append(n)
+    return [_LS_SEEN[0], _LS_SEEN[0] + 3] if _LS_SEEN else []
+
+
+def sc_lost_steer_revenge(new):
+    """2026-11-30 23:20:39 Mount Hospital: a lost steer leaves the console ignoring every later steer; at the revenge
+    swap both players' new links wait on unpinged holes. Old relay (no resend): both dropped. New: both answered."""
+    out, ok, base = [], True, None
+    for label, drop in LOST_STEER_CASES:
+        _LS_FIRST.clear(); _LS_SEEN.clear()
+        r = _lost_steer_case(new, drop)
+        good = r["d"] is not None and r["a"] is not None and r["d"] <= 30 and r["a"] <= 30
+        ok &= good if new else True
+        out.append(f"{label}: {_ls_fmt(r)}")
+    _LS_FIRST.clear(); _LS_SEEN.clear()
+    r0 = _lost_steer_case(new, lambda n, tx, t: False)
+    out.append(f"no loss (control): {_ls_fmt(r0)}")
+    ok &= (r0["d"] is not None and r0["a"] is not None and r0["resent"] == 0) if new else True
+    return ok, "\n      ".join(out)
+
+
+SCENARIOS.append(sc_lost_steer_revenge)
 
 
 def main():
