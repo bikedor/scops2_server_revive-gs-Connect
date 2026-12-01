@@ -2494,6 +2494,68 @@ def start_leave(j: str, why: str, now: float) -> None:
                 f"the start -> a back-out or a host kick, not a lost connection")
 
 
+# ---- Join collision (SCCT_RELAY_JOIN_COLLISION_LOG, default on; LOG ONLY: no routing or verdict changes) ----
+# Grok's suggestion, 2026-11-30: on a strict host, two different players who join within a few seconds of each other
+# don't get equal luck. Whichever one's join attempt lands on a hole the host is already pinging gets in at once; the
+# other lands on a hole nothing has pinged yet and must wait for the host's own ping rotation (one new hole roughly
+# every 11-25s) to reach it, often retrying its own join a few times in the meantime while it waits. Real example,
+# 2026-11-29 21:44, COOLDOR (strict host): DORIAN_D was in at 0.1s; ANDROID-DOR landed on a cold hole, retried 3
+# times over 33s (missing the host's ping by under a second on the 3rd try), and got in on the 4th. This does not
+# change behaviour - it only names the pattern and counts the retries, so how often it really happens (and how much
+# it costs) can be measured before anything is built to shrink the wait.
+#   JOIN COLLISION: host COOLDOR 24.69.254.96: ANDROID-DOR (hole 45002, cold hole - not yet pinged, attempt #1)
+#   joined 0.4s after DORIAN_D (hole 45001, warm/pinged hole, attempt #1)
+JOIN_COLLISION_LOG = _env_on("SCCT_RELAY_JOIN_COLLISION_LOG", "1")
+JOIN_COLLISION_WINDOW_S = float(os.environ.get("SCCT_RELAY_JOIN_COLLISION_WINDOW_S", "5"))   # how close counts as a collision
+JOIN_RETRY_RESET_S = float(os.environ.get("SCCT_RELAY_JOIN_RETRY_RESET_S", "60"))             # retry count resets after this much quiet
+JOIN_RECENT: dict = {}        # host -> [(ip, port, time, hole, cold, attempt)], pruned to JOIN_COLLISION_WINDOW_S
+JOIN_RETRY_COUNT: dict = {}   # (host, ip) -> (count, last attempt time)
+_JOIN_COLLISION_ERR = []
+
+
+def _join_collision_safe(fn):
+    def run(*a, **k):
+        if not JOIN_COLLISION_LOG or _JOIN_COLLISION_ERR:
+            return None
+        try:
+            return fn(*a, **k)
+        except Exception as e:      # noqa: BLE001 - log-only feature
+            _JOIN_COLLISION_ERR.append(e)
+            log(f"JOIN COLLISION error (logging off from here): {e!r}")
+            return None
+    run.__name__ = fn.__name__
+    return run
+
+
+def _join_warmth(cold: bool) -> str:
+    return "cold hole - not yet pinged" if cold else "warm/pinged hole"
+
+
+@_join_collision_safe
+def join_collision_track(host: str, ep, now: float, hole: int, cold: bool) -> None:
+    """Called the first time a brand-new join attempt (kind=new, ctx=join) learns which hole it landed on."""
+    ip = ep[0]
+    key = (host, ip)
+    cnt, last = JOIN_RETRY_COUNT.get(key, (0, -1e9))
+    cnt = (cnt + 1) if now - last <= JOIN_RETRY_RESET_S else 1
+    JOIN_RETRY_COUNT[key] = (cnt, now)
+    recent = JOIN_RECENT.setdefault(host, [])
+    recent[:] = [r for r in recent if now - r[2] <= JOIN_COLLISION_WINDOW_S]
+    others = [r for r in recent if r[0] != ip]
+    if others:
+        o = others[-1]
+        log(f"JOIN COLLISION: host {_hname(host)}: {_who(ip)} (hole {hole}, {_join_warmth(cold)}, "
+            f"attempt #{cnt}) joined {now - o[2]:.1f}s after {_who(o[0])} (hole {o[3]}, {_join_warmth(o[4])}, "
+            f"attempt #{o[5]})")
+    recent.append((ip, ep[1], now, hole, cold, cnt))
+
+
+@_join_collision_safe
+def join_collision_resolved(host: str, ep, now: float) -> None:
+    """Called when a join attempt is finally answered: that player got in, so its retry count resets for next time."""
+    JOIN_RETRY_COUNT.pop((host, ep[0]), None)
+
+
 # ---- AGE log (see AGE_LOG). Read-only: these functions only read relay state and write log lines. ----
 _AGE_ERR = []
 
@@ -2557,6 +2619,8 @@ def age_hole(host: str, ep, hole: int, now: float) -> None:
         return
     if rec["hole"] is None:
         _age_fill(rec, host, hole, now)
+        if JOIN_COLLISION_LOG and rec["kind"] == "new" and rec["ctx"] == "join":
+            join_collision_track(host, ep, now, hole, rec["cold"])
     elif rec["cur"] != hole:
         rec["events"].append((now - rec["t0"], f"on {hole} (was {rec['cur']})"))
         rec["cur"] = hole
@@ -2606,6 +2670,8 @@ def age_emit(rec: dict, now: float, outcome: str, via=None, why: str = "") -> No
         rejoin_track(rec, now, outcome)
     if START_LOG:
         start_track(rec, now, outcome)
+    if JOIN_COLLISION_LOG and outcome == "answered" and rec["kind"] == "new" and rec["ctx"] == "join":
+        join_collision_resolved(rec["host"], rec["ep"], now)
 
 
 @_age_safe
@@ -3767,6 +3833,10 @@ def main(argv=None) -> int:
         log(f"  START: " + (f"on (log only) - one 'START' line when the host starts a round (sent by the lobby server): "
             f"each room player's links at that moment; a 'LEAVE' line for a room leave within {START_LEAVE_S:.0f}s of "
             f"it, saying whether that player had a link with no path at the start" if START_LOG else "off"))
+        log(f"  JOIN COLLISION: " + (f"on (log only) - one 'JOIN COLLISION' line when two different players' join "
+            f"attempts on the same host land within {JOIN_COLLISION_WINDOW_S:.0f}s of each other: which got a warm/pinged "
+            f"hole vs. a cold one, and which retry attempt each was" if JOIN_COLLISION_LOG and AGE_LOG
+            else "on, but no lines (needs AGE LOG)" if JOIN_COLLISION_LOG else "off"))
         log(f"  RELAY GUARD: " + (f"on (log only, nothing dropped) - per-link peak packets/s and largest packet, 'would-limit' "
             f"lines above {GUARD_PPS} pkt/s or {GUARD_MAX_PKT} B, summary every {GUARD_SUMMARY_S:.0f}s, unmapped senders counted"
             if GUARD_LOG else "off"))

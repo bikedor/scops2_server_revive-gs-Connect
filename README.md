@@ -327,6 +327,8 @@ Optional friend settings (defaults work; change only when testing):
 | `SCCT_RELAY_NATMAP_LOG=1` | log a `NATMAP` line per host: one public port for every hole, or a different port per hole (symmetric NAT), plus a line when a hole's port changes (log only) |
 | `SCCT_RELAY_START_LOG=1` | the lobby server tells the relay when a host starts a round; log a `START` line with each room player's links (ready / LATE / NOT READY) and a `LEAVE` line for a room leave within 30 s of it, lost connection vs back-out/kick (log only, both servers) |
 | `SCCT_ROOMINFO_LOG=1` | lobby server: log a `ROOMINFO` line when the host changes any of the room info's first 4 bytes (log only) |
+| `SCCT_RELAY_JOIN_COLLISION_LOG=1` | log a `JOIN COLLISION` line when two different players' join attempts on the same host land within 5s of each other: which got a warm/pinged hole vs. a cold one, and which retry attempt each was (log only) |
+| `SCCT_RELAY_FAIR_HANDOUT=1` | when a hole kept warm for one player's idle link would otherwise go to a different player's new link, give the new link a different open hole instead if one is just as good (`FAIR HANDOUT` lines); never takes the hole the host is actively pinging; falls back to the old behaviour with no alternative (real, routing-affecting; 0 = off) |
 | `SCCT_KICKBAN=1` | remember bans per room and refuse banned players at join; `0` turns this off |
 | `SCCT_BAN_JOIN_REASON=7` | refusal code a banned player gets (7 = room full, 1 = no longer available) |
 

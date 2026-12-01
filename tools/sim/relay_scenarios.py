@@ -2890,6 +2890,39 @@ def sc_fair_handout_ordinary_session_unchanged(new):
 SCENARIOS.append(sc_fair_handout_ordinary_session_unchanged)
 
 
+def sc_join_collision_log(new):
+    """2026-11-29/30 - JOIN COLLISION line (log only, SCCT_RELAY_JOIN_COLLISION_LOG). Grok's suggestion: two different
+    players joining a strict host within a few seconds of each other don't get equal luck - whichever lands on the
+    host's already-pinged hole gets in at once, the other lands cold and has to retry its own join. Replays the real
+    2026-11-14 22:08 COOLDOR case (no forward) from sc_strict_nat_second_joiner: ANDROID-DOR joins, DORIAN_D 1s
+    later. With the flag on: one JOIN COLLISION line naming DORIAN_D's cold hole and ANDROID-DOR's warm one, both
+    attempt #1 (the collision is on the very first try). With it off: no line. Every other log line, who gets in,
+    and how many tries it takes are identical either way - this only names the pattern, it changes nothing."""
+    results = {}
+    for on in (True, False):
+        w = World(new, poison=True)
+        w.mod.JOIN_COLLISION_LOG = on
+        a = Player(w, ANDROID, "ANDROID-DOR", "111", 62000)
+        b = Player(w, DORIAN, "DORIAN_D", "111", 20000)
+        a.join(30.0)
+        b.join(31.0)
+        w.sim.run_until(BASE + 200, w.mod)
+        other = [m for _, m in SIM.logs if not m.startswith("JOIN COLLISION")]
+        results[on] = (w.lines("JOIN COLLISION"), other, _joins_txt(a), _joins_txt(b))
+    lines_on, other_on, a_on, b_on = results[True]
+    lines_off, other_off, a_off, b_off = results[False]
+    hit = [m for m in lines_on if "DORIAN_D" in m and "ANDROID-DOR" in m and "cold hole - not yet pinged" in m
+           and "warm/pinged hole" in m and "attempt #1" in m]
+    same = other_on == other_off and a_on == a_off and b_on == b_off
+    ok = (len(hit) == 1 and not lines_off and same) if new else True
+    return ok, (f"JOIN COLLISION lines with it on {len(lines_on)} (matching {len(hit)}), with it off {len(lines_off)}; "
+                f"everything else identical on/off: {same}; ANDROID-DOR {a_on}, DORIAN_D {b_on}"
+                + (f"\n      e.g. {hit[0][:260]}" if hit else ""))
+
+
+SCENARIOS.append(sc_join_collision_log)
+
+
 def main():
     allok = True
     for sc in SCENARIOS:
