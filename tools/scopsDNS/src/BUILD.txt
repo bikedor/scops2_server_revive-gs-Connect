@@ -1,0 +1,26 @@
+SCOPS Mac / Linux window - rebuild from source
+================================================
+Source: src/main.go (one file, no modules).
+Needs Go 1.21 or newer. Nothing else.
+
+From this folder:
+
+  CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags "-s -w" -o bin/scops-linux-amd64  src/main.go
+  CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags "-s -w" -o bin/scops-linux-arm64  src/main.go
+  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags "-s -w" -o bin/scops-darwin-amd64 src/main.go
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w" -o bin/scops-darwin-arm64 src/main.go
+
+Or, with the file as main.go in its own folder: go build -o scops .
+
+The programs are static. No Python, no libc.
+
+Tests used SCOPS_NO_BROWSER=1 and SCOPS_DNS_PORT (a free port, so root is not
+needed). Players do not set those. The launchers ask for the password so the
+real window can use port 53.
+
+V8.23 test knobs (tests only; players never set these):
+  SCOPS_NO_BROWSER=1        do not open a browser
+  SCOPS_DNS_PORT=N          local DNS on port N instead of 53
+  SCOPS_UPNP_REFRESH_SEC=N  refresh UPnP forwards every N seconds instead of 20 minutes
+  SCOPS_FW_STATE=path       where the list of firewall rules SCOPS added is kept
+                            (default: scops-firewall-added.txt next to the launchers)
