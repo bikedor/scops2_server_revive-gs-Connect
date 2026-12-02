@@ -133,6 +133,53 @@ def _apply_room_overrides(room, *, log_fp=None) -> None:
         log_line(f"[{now_ts()}] ROOM_OVERRIDE applied: {applied}", log_fp=log_fp)
 
 
+
+# ---- Room game type and mode, from the room info blob (captures 2026-11-20) ----
+# First byte of the room info the host sends at CREATE_ROOM (12) and every room update (31):
+#   bit 0x04 = Game Type Ranking (clear = Free); low 2 bits = mode: 3 Neutralisation, 2 Sabotage, 1 Extraction.
+#   Ranking+NEU 0x0f, Free+NEU 0x0b, Ranking+SAB 0x0e, Ranking+EXT 0x0d, Free+EXT 0x09, Free+SAB 0x0a.
+#   Other bits (0x08, 0x10) vary between hosts and are not used.
+_ROOM_MODE_BITS = {3: "NEU", 2: "SAB", 1: "EXT"}
+
+
+def room_flags(info) -> tuple:
+    """(ranked: bool or None, mode: 'NEU'/'SAB'/'EXT'/'UNK') from a room info blob; (None, 'UNK') if there is none."""
+    try:
+        b0 = bytes(info or b"")[0]
+    except Exception:
+        return None, "UNK"
+    return bool(b0 & 0x04), _ROOM_MODE_BITS.get(b0 & 0x03, "UNK")
+
+
+def room_flags_text(info) -> str:
+    rk, md = room_flags(info)
+    if rk is None:
+        return "unknown"
+    return f"{'RANKING' if rk else 'FREE'} {md} (byte 0x{bytes(info)[0]:02x})"
+
+
+# ---- ROOMINFO line (SCCT_ROOMINFO_LOG, default on; LOG ONLY): which of the room info's first 4 bytes the host changed ----
+# Byte 0 is the Game Type and mode (ROOM_KIND above). Bytes 1-3 are not understood yet; 2026-11-29 17:12:58 (ANDROID-DOR,
+# Orphanage revenge) they went 28 25 60 -> a8 28 60 on the one round where a player was put in as a spectator, and never
+# changed between any other pair of rounds that night. One line per change, to learn what they mean:
+#   ROOMINFO: room 105 (ANDROID-DOR, Orphanage): byte 1 28->a8, byte 2 25->28
+ROOMINFO_LOG = os.environ.get("SCCT_ROOMINFO_LOG", "1").strip().lower() not in ("0", "off", "false", "no", "")
+# START line (SCCT_RELAY_START_LOG, default on): tell the relay when a host starts a round (lobby msg 17), so it can log
+# where each room player's links stand at that moment. Log only on both sides; an older relay ignores the message.
+RELAY_START_NOTIFY = os.environ.get("SCCT_RELAY_START_LOG", "1").strip().lower() not in ("0", "off", "false", "no", "")
+
+
+def roominfo_diff(old, new) -> str:
+    """'byte 1 28->a8, byte 2 25->28' for the first 4 bytes of two room info blobs; '' when they match (or one is empty)."""
+    try:
+        a, b = bytes(old or b"")[:4], bytes(new or b"")[:4]
+        if len(a) < 4 or len(b) < 4:
+            return ""
+        return ", ".join(f"byte {i} {a[i]:02x}->{b[i]:02x}" for i in range(4) if a[i] != b[i])
+    except Exception:
+        return ""
+
+
 def _room_name_from_blob(info_blob: bytes) -> str:
     """Best-effort map/room name embedded in the 96-byte info blob (e.g. 'Cinema')."""
     try:
@@ -523,6 +570,76 @@ def _req_payload_strs(msg):
         return []
 
 
+# Kick and ban. The host sends ['10', [room, name, '']] (kick), ['36', [room, name, '']] (ban) and ['40', [room, name]]
+# (unban). In the captures of 2026-11-08 the removed player's game leaves by itself after a packet on the game link, and
+# the server pushes nothing to it. What the server has to do is remember a ban, or the player can simply join again.
+# Bans live in memory: they end when the room closes or the lobby server restarts.
+_ROOM_BANS: dict = {}      # room id (str) -> {"master": host name (lower case), "names": set of banned names (lower case)}
+_BAN_LOCK = threading.Lock()
+
+
+def _kickban_on():
+    return os.environ.get("SCCT_KICKBAN", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _is_banned(room_id, username):
+    """True if username is banned from this room. The stored host must match, because a room id may be used again."""
+    if not _kickban_on() or not username:
+        return False
+    rid = str(room_id)
+    master = None
+    try:
+        for r in _lobby_state.get_rooms():
+            if str(r.group_id) == rid:
+                master = str(r.master).lower()
+                break
+    except Exception:
+        pass
+    with _BAN_LOCK:
+        ent = _ROOM_BANS.get(rid)
+        if ent is None:
+            return False
+        if master is not None and ent["master"] != master:
+            _ROOM_BANS.pop(rid, None)     # left over from an earlier room with the same id
+            return False
+        return str(username).lower() in ent["names"]
+
+
+def _kickban_record(subtype, pl, username, log_fp=None):
+    """Note a kick (10), ban (36) or unban (40). Only the room's host can change the ban list: the game also sends 40 with
+    every invite, and a joiner must not be able to lift a ban."""
+    if not _kickban_on() or len(pl) < 2:
+        return
+    rid, victim = str(pl[0]), str(pl[1])
+    what = {10: "KICK", 36: "BAN", 40: "UNBAN"}.get(subtype, str(subtype))
+    master = None
+    try:
+        for r in _lobby_state.get_rooms():
+            if str(r.group_id) == rid:
+                master = str(r.master)
+                break
+    except Exception:
+        pass
+    is_host = master is not None and master.lower() == str(username or "").lower()
+    if subtype == 10:
+        log_line(f"[{now_ts()}] ROUTER_WM {what} room={rid} target={victim!r} by {username!r} host={is_host}", log_fp=log_fp)
+        return
+    if not is_host or victim.lower() == master.lower():
+        log_line(f"[{now_ts()}] ROUTER_WM {what} ignored: room={rid} target={victim!r} by {username!r} (room host is {master!r})", log_fp=log_fp)
+        return
+    with _BAN_LOCK:
+        ent = _ROOM_BANS.get(rid)
+        if ent is None or ent["master"] != master.lower():
+            ent = {"master": master.lower(), "names": set()}
+            _ROOM_BANS[rid] = ent
+        if subtype == 36:
+            ent["names"].add(victim.lower())
+        else:
+            ent["names"].discard(victim.lower())
+        count = len(ent["names"])
+    log_line(f"[{now_ts()}] ROUTER_WM {what} room={rid} target={victim!r} by host {username!r} ({count} banned in this room)", log_fp=log_fp)
+
+
 _WM_CONNS = {}
 
 
@@ -643,14 +760,31 @@ def _find_registered_user(userdb, name):
     """Canonical (stored) spelling of a registered user name, or None."""
     if userdb is None or not name:
         return None
-    try:
+
+    def _scan():
         with userdb._lock:
             for k in (userdb._data.get("users") or {}):
                 if k.lower() == name.lower():
                     return k
+        return None
+
+    try:
+        hit = _scan()
+        if hit is not None:
+            return hit
+        # New accounts are written to users.json by the router process (40000), and this lobby process only reads the
+        # file at startup, so anyone who registered later looked unknown and friend requests to them were refused. Read
+        # the file again on a miss. Use a separate UserDB: load() empties the data when a read fails (for example while
+        # the router is replacing the file), and a failed reload must not cost us the accounts we already know.
+        fresh = type(userdb)(str(userdb.path))
+        fresh.load()
+        fresh_users = fresh._data.get("users") or {}
+        if fresh_users:
+            with userdb._lock:
+                userdb._data.setdefault("users", {}).update(fresh_users)
+        return _scan()
     except Exception:
         return None
-    return None
 
 
 def _build_gs_frame(msg_type, dl_list, b5=0x14):
@@ -910,6 +1044,68 @@ def _relay_ip() -> str:
     return (os.environ.get("SCCT_RELAY_IP", "").strip() or os.environ.get("SCCT_PUBLIC_IP", "").strip())
 
 
+# Join outcome log (log only; changes nothing sent to players). Each JOIN_ROOM by a non-host starts a watch;
+# the game's "join completed" (lobby msg 34) ends it with "JOIN OK", and no completion within
+# SCCT_JOIN_WATCH_SECONDS (default 30) logs "JOIN NOT COMPLETED". Off with SCCT_JOIN_LOG=0.
+_JOIN_WATCH: dict = {}
+_JOIN_STATS = {"ok": 0, "late": 0, "not_completed": 0}
+_JOIN_WATCH_LOCK = threading.Lock()
+
+
+def _join_log_on() -> bool:
+    return os.environ.get("SCCT_JOIN_LOG", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _join_watch_start(user, room, host_ip, via, *, log_fp=None) -> None:
+    try:
+        if not _join_log_on():
+            return
+        key = (str(user or "").lower(), str(room))
+        token = object()
+        with _JOIN_WATCH_LOCK:
+            _JOIN_WATCH[key] = {"t0": time.time(), "user": str(user or ""), "room": str(room),
+                                "host": str(host_ip or "?"), "via": via, "token": token}
+        secs = max(5.0, float(os.environ.get("SCCT_JOIN_WATCH_SECONDS", "30")))
+
+        def _check(key=key, token=token, secs=secs):
+            with _JOIN_WATCH_LOCK:
+                w = _JOIN_WATCH.get(key)
+                if w is None or w["token"] is not token:
+                    return
+                w["timed_out"] = True
+                _JOIN_STATS["not_completed"] += 1
+                st = dict(_JOIN_STATS)
+            log_line(f"[{now_ts()}] JOIN NOT COMPLETED room {w['room']} by {w['user']} (host {w['host']}, {w['via']}): "
+                     f"no 'joined' from the game within {secs:.0f}s [joins ok={st['ok']} late={st['late']} "
+                     f"not_completed={st['not_completed']}]", log_fp=log_fp)
+
+        t = threading.Timer(secs, _check)
+        t.daemon = True
+        t.start()
+    except Exception:
+        pass
+
+
+def _join_watch_done(user, room, *, log_fp=None) -> None:
+    try:
+        if not _join_log_on():
+            return
+        key = (str(user or "").lower(), str(room))
+        with _JOIN_WATCH_LOCK:
+            w = _JOIN_WATCH.pop(key, None)
+            if w is None:
+                return
+            late = bool(w.get("timed_out"))
+            _JOIN_STATS["late" if late else "ok"] += 1
+            st = dict(_JOIN_STATS)
+        took = time.time() - w["t0"]
+        tag = "JOIN OK (late)" if late else "JOIN OK"
+        log_line(f"[{now_ts()}] {tag} room {w['room']} by {w['user']} (host {w['host']}, {w['via']}) in {took:.1f}s "
+                 f"[joins ok={st['ok']} late={st['late']} not_completed={st['not_completed']}]", log_fp=log_fp)
+    except Exception:
+        pass
+
+
 def _relay_notify(payload: dict, *, log_fp=None) -> None:
     global _RELAY_SOCK
     if not _relay_enabled():
@@ -929,6 +1125,23 @@ def _room_host_ip(room) -> str:
     return str(getattr(room, "real_ip_addr", "") or getattr(room, "ip_addr", "") or "")
 
 
+# public IP -> the address the console reported as its own in LOBBYSERVERLOGIN (DL[2]). Equal to the public IP when the
+# console has no router in front of it (DORIAN_D's PS2 on the modem); a private address (192.168.x) means it is behind NAT.
+_LOGIN_LAN_IP: dict = {}
+
+
+def _direct_host_match(creator_ip: str, username: str) -> bool:
+    """SCCT_DIRECT_HOSTS=name,ip,...: hosts whose router really lets outside players reach them (DMZ, or UDP 3658 and
+    10070-10080 forwarded to the console/PCSX2). A room made by such a host is advertised with its own address and
+    skips the relay, so no steering is needed (the game honours only ~11 steers per login). Opt-in only: a host that
+    answers the VPS from an unpinged port is only address-restricted, which does NOT prove other players can reach it."""
+    raw = os.environ.get("SCCT_DIRECT_HOSTS", "")
+    items = {x.strip().lower() for x in raw.replace(";", ",").split(",") if x.strip()}
+    if not items:
+        return False
+    return str(creator_ip or "").strip().lower() in items or str(username or "").strip().lower() in items
+
+
 def _relay_room_at_create(room, creator_ip: str, *, log_fp=None) -> bool:
     """SCCT_RELAY=1: a room hosted by an outside (public) client is advertised with the relay address everywhere
     (fields 18/19 and both blob slots), because the game dials the address from its room list, not from the
@@ -937,6 +1150,9 @@ def _relay_room_at_create(room, creator_ip: str, *, log_fp=None) -> bool:
         return False
     rip = _relay_ip()
     if not rip or not creator_ip or is_private_addr(creator_ip):
+        return False
+    if _direct_host_match(creator_ip, getattr(room, "master", "")):
+        log_line(f"[{now_ts()}] ROUTER_WM CREATE_ROOM direct: room by {room.master} at {creator_ip} advertised with the host's own address (SCCT_DIRECT_HOSTS), relay skipped", log_fp=log_fp)
         return False
     room.real_ip_addr = creator_ip
     room.ip_addr = rip
@@ -955,8 +1171,15 @@ def _relay_for_joiner(joiner_ip: str, room, is_host: bool) -> str:
     return str(room.ip_addr or _relay_ip())
 
 
+# Port joiners dial on the relay (it listens on 3658 and 10070-10080). The host's blob carries the EXTERNAL port its
+# router gave the game's 3658 socket; behind a router that changes ports (Strider, 2026-11-11: 3658 -> 51526) a
+# rewrite that kept that port sent every joiner to <relay>:51526, where nothing listens, and all joins failed after ~5 s.
+RELAY_JOIN_PORT = int(os.environ.get("SCCT_RELAY_JOIN_PORT", "3658"))
+
+
 def _rewrite_room_blob(blob: bytes, ip: str) -> bytes:
-    """Replace both address slots of the 96-byte room info blob (ASCII at 48/72, binary at 64/88; ports kept)."""
+    """Point both address slots of the 96-byte room info blob at the relay: ASCII IP at 48/72, binary IP at 64/88,
+    big-endian port at 68/92 (set to RELAY_JOIN_PORT; SCCT_RELAY_JOIN_PORT=0 keeps the host's ports as before)."""
     try:
         if not isinstance(blob, (bytes, bytearray)) or len(blob) != 96:
             return blob
@@ -967,6 +1190,10 @@ def _rewrite_room_blob(blob: bytes, ip: str) -> bytes:
         b[64:68] = raw
         b[72:88] = txt
         b[88:92] = raw
+        if RELAY_JOIN_PORT:
+            port = RELAY_JOIN_PORT.to_bytes(2, "big")
+            b[68:70] = port
+            b[92:94] = port
         return bytes(b)
     except Exception:
         return blob
@@ -1154,6 +1381,50 @@ def _build_ct34_dl(
     # 3-field format ['38', '1', [...]] broke pers_proxy connections.
     # 2-field format ['38', ['1', [...]]] is what the game parses correctly.
     return [result, [subtype, module_info]]
+
+
+ACCOUNT_CHECK = os.environ.get("SCCT_ACCOUNT_CHECK", "1").strip().lower() not in ("0", "off", "false", "no")
+ACCOUNT_LOGIN_MAX_S = float(os.environ.get("SCCT_ACCOUNT_LOGIN_MAX_S", str(12 * 3600)))
+
+
+def _account_change_allowed(clt, target, userdb) -> tuple[bool, str]:
+    """Password change / account removal (from the Pandora Tomorrow v32 server). Before, the server changed or deleted
+    whatever account the request named, so anyone could reset or delete another player's account. Now the request must
+    come from the address where that account last logged in with its password (the router's LOGIN, which may be another
+    connection or process), within ACCOUNT_LOGIN_MAX_S, and the connection must not be identified as another player.
+    SCCT_ACCOUNT_CHECK=0 restores the old behaviour."""
+    if not ACCOUNT_CHECK:
+        return True, "check off"
+    if not target:
+        return False, "no account named"
+    cu = getattr(clt, "username", None)
+    if cu and str(cu).lower() != str(target).lower():
+        return False, f"connection is {cu!r}"
+    if userdb is None:
+        return False, "no user database"
+    try:
+        userdb.load()
+    except Exception:
+        pass
+    u = userdb.get_user(target)
+    if not u:
+        return False, "no such account"
+    ip = clt.addr[0] if getattr(clt, "addr", None) else None
+    if u.get("last_login_ip") != ip:
+        return False, f"last password login from {u.get('last_login_ip')!r}, request from {ip!r}"
+    if time.time() - float(u.get("last_login_ts", 0)) > ACCOUNT_LOGIN_MAX_S:
+        return False, "last password login too long ago"
+    return True, "verified login from this address"
+
+
+def _account_fail(msg, mtype_value: int):
+    import gsm
+    from data import List
+    r = gsm.GSMResponse(msg)
+    r.header.property = gsm.PROPERTY.GS
+    r.header.type = gsm.MESSAGE_TYPE.GSFAIL
+    r.dl = List([mtype_value.to_bytes(1, "little")])
+    return r
 
 
 def handle_message(
@@ -1504,6 +1775,12 @@ def handle_message(
 
         if login_ok:
             log_line(f"[{now_ts()}] ROUTER_WM LOGIN OK: user={username!r}", log_fp=log_fp)
+            if userdb is not None and username and not login_encrypted_unparsed:
+                try:
+                    userdb.note_login(username, clt.addr[0])
+                    userdb.save()
+                except Exception:
+                    pass
         else:
             log_line(f"[{now_ts()}] ROUTER_WM LOGIN REJECT: user={username!r}", log_fp=log_fp)
             fail_res = gsm.GSMResponse(msg)
@@ -1581,6 +1858,8 @@ def handle_message(
             if msg.dl is not None and msg.dl.lst and isinstance(msg.dl.lst[0], str):
                 clt.username = msg.dl.lst[0]
             svid = str(msg.dl.lst[1]) if msg.dl and len(msg.dl.lst) > 1 else "?"
+            if msg.dl and len(msg.dl.lst) > 2 and isinstance(msg.dl.lst[2], str) and clt.addr:
+                _LOGIN_LAN_IP[str(clt.addr[0])] = msg.dl.lst[2]
             log_line(
                 f"[{now_ts()}] ROUTER_WM LOBBYSERVERLOGIN user={clt.username} svid={svid}",
                 log_fp=log_fp,
@@ -1731,6 +2010,33 @@ def handle_message(
                 def _num(v):
                     try: return int(float(v))
                     except Exception: return 0
+                # Per-mode Ranking tabs (captures 2026-11-20): request field 4 is the tab, 0 Overall, 1 Extraction, 2 Sabotage,
+                # 3 Neutralisation; the columns asked for are the same (GEN_/SPY_/SEN_) on every tab. SCCT_RANKED_MODE_TABS=1 answers
+                # tabs 1-3 from that mode's ledger (<MODE>_GEN_/_SPY_/_SEN_ keys). The "my stats" query (type 2) always stays on the
+                # overall numbers: the end-of-match results screen takes its Old Total from it. Level stays the overall level.
+                try:
+                    _tab = str(_rq[3])
+                except Exception:
+                    _tab = "0"
+                _tmode = {"1": "EXT", "2": "SAB", "3": "NEU"}.get(_tab)
+                # SCCT_RANKED_MYSTATS_TABS=1 (2026-11-23 tab test: Game Statistics reads the played mode's tab on the
+                # player's side): the "my stats" query (type 2) on tabs 1-3 is answered from that mode too.
+                _mystats_tabs = os.environ.get("SCCT_RANKED_MYSTATS_TABS", "0").strip().lower() in ("1", "on", "true", "yes")
+                if (_tmode and (_qtype != "2" or _mystats_tabs)
+                        and os.environ.get("SCCT_RANKED_MODE_TABS", "0").strip().lower() in ("1", "on", "true", "yes")):
+                    _mv = {}
+                    for _n, _st0 in _db.items():
+                        _v = {"GEN_LEVEL": _st0.get("GEN_LEVEL", 1)}
+                        for _side in ("SPY", "SEN"):
+                            for _f in ("SCORE", "GAMES", "WON", "TIME"):
+                                _v[f"{_side}_{_f}"] = _num(_st0.get(f"{_tmode}_{_side}_{_f}", 0))
+                        _v["GEN_SCORE"] = _v["SPY_SCORE"] + _v["SEN_SCORE"]
+                        for _f in ("GAMES", "WON", "TIME"):
+                            _v[f"GEN_{_f}"] = _v[f"SPY_{_f}"] + _v[f"SEN_{_f}"]
+                        _v["NB_DISC"] = _num(_st0.get(f"{_tmode}_NB_DISC", 0))
+                        _mv[_n] = _v
+                    _db = _mv
+                    log_line(f"[{now_ts()}] LADDER_MODULE mode tab {_tab} ({_tmode}): answering from the {_tmode} ledger", log_fp=log_fp)
                 _ranked = sorted(_db.keys(), key=lambda n: (-_num(_db[n].get(_skey, 0)), n.upper()))
                 def _row_for(name):
                     st = dict(_db.get(name) or {})
@@ -1773,11 +2079,39 @@ def handle_message(
                 _rows = [_row_for(n) for n in _names]
                 # Diagnostic (only while state/ladder_diag.flag exists): the post-match "my stats" query gets recognisable
                 # score values (GEN 333 / SPY 555 / SEN 777) so the Game Statistics "Old Total" shows which column it reads.
+                # Tab test (state/ladder_diag.flag containing "tabs"): each Ranking tab's "my stats" answer gets its own
+                # recognisable Spy/Mercenary numbers, so the Old Total on the Game Statistics screen shows which tab (and
+                # which side column) the game reads: Overall 300/400, Extraction 1100/1200, Sabotage 2100/2200,
+                # Neutralisation 3100/3200 (Spy/Mercenary). Display only: recording still uses the real totals.
                 try:
-                    if _qtype == "2" and (_sp.parent / "ladder_diag.flag").exists() and (_sp.parent / "ladder_diag.flag").read_text(encoding="utf-8-sig", errors="ignore").strip().lower() == "diag":
+                    _dflag = _sp.parent / "ladder_diag.flag"
+                    _dmode = _dflag.read_text(encoding="utf-8-sig", errors="ignore").strip().lower() if _dflag.exists() else ""
+                    if _dmode not in ("plist",) and _qtype != "2":
+                        _dmode = ""
+                    if _dmode == "plist":
+                        # Player list test (2026-11-24, state/ladder_diag.flag containing "plist"): EVERY ladder answer (all
+                        # query types, all rows) gets one different number per column, so the "(n)" after each name in the
+                        # in-game Player List shows which stat the game prints there. Display only: nothing is recorded.
+                        # Level 7/8/9 (GEN/SPY/SEN), 20 games with 5 disconnections = 75% finished, rank 42/43.
+                        _dv = {"GEN_LEVEL": "7", "SPY_LEVEL": "8", "SEN_LEVEL": "9",
+                               "GEN_SCORE": "4321", "SPY_SCORE": "2100", "SEN_SCORE": "2221",
+                               "GEN_GAMES": "20", "SPY_GAMES": "11", "SEN_GAMES": "14", "NB_DISC": "5",
+                               "GEN_WON": "16", "SPY_WON": "17", "SEN_WON": "18",
+                               "GEN_WINRATIO": "61", "SPY_WINRATIO": "62", "SEN_WINRATIO": "63",
+                               "GEN_TIME": "3600", "SPY_TIME": "3601", "SEN_TIME": "3602",
+                               "GLOBAL_RANK": "42", "QUERY_RANK": "43"}
+                        _rows = [[_dv.get(c, v) for c, v in zip(_cols, r)] for r in _rows]
+                        log_line(f"[{now_ts()}] LADDER_MODULE PLAYER LIST TEST type={_qtype} tab={_tab} cols={_cols} rows={_rows[:4]}", log_fp=log_fp)
+                    elif _dmode == "diag":
                         _dv = {"GEN_SCORE": "333", "SPY_SCORE": "555", "SEN_SCORE": "777"}
                         _rows = [[_dv.get(c, v) for c, v in zip(_cols, r)] for r in _rows]
                         log_line(f"[{now_ts()}] LADDER_MODULE DIAG my-stats values for {_qargs}: {_rows}", log_fp=log_fp)
+                    elif _dmode == "tabs":
+                        _tb = {"0": 0, "1": 1000, "2": 2000, "3": 3000}.get(_tab, 0)
+                        _dv = {"SPY_SCORE": str(_tb + (100 if _tb else 300)), "SEN_SCORE": str(_tb + (200 if _tb else 400))}
+                        _dv["GEN_SCORE"] = str(int(_dv["SPY_SCORE"]) + int(_dv["SEN_SCORE"]))
+                        _rows = [[_dv.get(c, v) for c, v in zip(_cols, r)] for r in _rows]
+                        log_line(f"[{now_ts()}] LADDER_MODULE TAB TEST tab {_tab} ({ {'0': 'Overall', '1': 'Extraction', '2': 'Sabotage', '3': 'Neutralisation'}.get(_tab, '?') }) my-stats values for {_qargs}: {_rows}", log_fp=log_fp)
                 except Exception as _e:
                     log_line(f"[{now_ts()}] LADDER_MODULE diag error: {_e!r}", log_fp=log_fp)
                 if not _rows and _qtype in ("1", "2"):
@@ -2156,6 +2490,20 @@ def handle_message(
                 return _lobby_reply(msg, 106, [_who] + _entries)
             return _lobby_raw_reply(msg, 106, [_who] + _entries)
 
+        if lobby_subtype in (10, 36, 40):
+            _kickban_record(lobby_subtype, _req_payload_strs(msg), clt.username, log_fp=log_fp)
+
+        if lobby_subtype == 10 and os.environ.get("SCCT_KICK_REPLY", "0").strip().lower() in ("1", "on", "true", "yes", "typed"):
+            # 2026-11-28: PLAYER_KICK ['10', [room, name, '']] used to fall through to the generic empty GSSUCCESS at the
+            # end (logged "UNHANDLED subtype=10"), an untyped stray reply like the ones Round 32 removed for 15/31/34/70.
+            # The game waits for a typed reply: its PLAYER_KICK reply parser (SC3_ON.ELF 0x37e380,
+            # CGSLobbyLib::LobbyRcv_PlayerKick) reads ['38', ['10', [<int>, <string>]]], i.e. the room id and the name.
+            # Answer with that echo. Off by default (SCCT_KICK_REPLY=0 keeps the old reply).
+            _plk = _req_payload_strs(msg)
+            _kick_pl = [_plk[0] if _plk else "0", _plk[1] if len(_plk) > 1 else ""]
+            log_line(f"[{now_ts()}] ROUTER_WM LOBBY_MSG 10 (kick) from {clt.username!r}: {_plk} -> typed reply {_kick_pl}", log_fp=log_fp)
+            return _lobby_reply(msg, 10, _kick_pl)
+
         if lobby_subtype in (36, 40) and os.environ.get("SCCT_BAN_REPLY", "none").strip().lower() not in ("off", "false", "no", "old"):
             # PLAYER_BAN / PLAYER_UNBAN: the game sends PLAYER_UNBAN [room, player] with every invite. The generic
             # untyped reply used before is a stray reply that can upset the client's reply queue; answer with a typed
@@ -2483,6 +2831,15 @@ def handle_message(
                 except Exception:
                     pass
 
+            try:   # Game Type and mode the room was created with (log only); a new room never inherits old labels
+                _rk = _lobby_state.__dict__.setdefault("room_kind", {})
+                for _k in [k for k in _rk if k == str(rid) or k.startswith(str(rid) + ":")]:
+                    _rk.pop(_k, None)
+                _rk[str(rid) + ":created"] = room_flags_text(getattr(room, "info", b""))
+                log_line(f"[{now_ts()}] ROOM_KIND room {rid} created: {_rk[str(rid) + ':created']}", log_fp=log_fp)
+            except Exception as _e:
+                log_line(f"[{now_ts()}] ROOM_KIND failed: {_e!r}", log_fp=log_fp)
+
             # SCCT_CREATE_ACK=roomid: reply S->P in the same shape JOIN_LOBBY uses
             # (LOBBY_MSG, ['38', ['12', [room_id]]]). Default keeps the old reply.
             _ca = os.environ.get("SCCT_CREATE_ACK", "legacy").strip().lower()
@@ -2540,6 +2897,12 @@ def handle_message(
                 # Round 33: proper refusal (GROUP_NOT_EXIST) instead of the generic stray reply
                 log_line(f"[{now_ts()}] ROUTER_WM JOIN_ROOM room {want} not found: refusal reply [39,[24,[1,{want}]]]", log_fp=log_fp)
                 return _lobby_fail(msg, 24, 1, want)
+            if target is not None and _is_banned(target.group_id, clt.username):
+                # The game has no "you are banned" reason that we know of, so refuse as "room full" (7). Not yet tried in
+                # the real game; SCCT_BAN_JOIN_REASON changes the code (1 = "no longer available").
+                _bar = int(os.environ.get("SCCT_BAN_JOIN_REASON", "7") or 7)
+                log_line(f"[{now_ts()}] ROUTER_WM JOIN_ROOM {clt.username!r} is banned from room {want}: refusal reply [39,[24,[{_bar},{want}]]]", log_fp=log_fp)
+                return _lobby_fail(msg, 24, _bar, want)
             if target is None and want >= 0 and os.environ.get("SCCT_STALE_JOIN_CLEAN", "0").strip().lower() not in ("0", "off", "false", "no"):
                 # The client tried to join a room that no longer exists (it still lists it). After the generic failure
                 # reply (the game then shows "The game is no longer available") tell THIS client to drop the room.
@@ -2568,8 +2931,11 @@ def handle_message(
                     _host24 = False
                 _relay24 = _relay_for_joiner(str(clt.addr[0]), target, _host24)
                 if _relay24:
-                    _relay_notify({"op": "map", "joiner": str(clt.addr[0]), "host": _room_host_ip(target), "room": str(target.group_id), "user": str(clt.username or "")}, log_fp=log_fp)
+                    _relay_notify({"op": "map", "joiner": str(clt.addr[0]), "host": _room_host_ip(target), "room": str(target.group_id), "user": str(clt.username or ""),
+                                   "host_lan": _LOGIN_LAN_IP.get(_room_host_ip(target), "")}, log_fp=log_fp)
                     log_line(f"[{now_ts()}] ROUTER_WM JOIN_ROOM relay: joiner {clt.username}@{clt.addr[0]} dials {_relay24} for room {target.group_id} (host {_room_host_ip(target)})", log_fp=log_fp)
+                if not _host24:
+                    _join_watch_start(clt.username, target.group_id, _room_host_ip(target), "relay" if _relay24 else "direct", log_fp=log_fp)
                 if _host24 and os.environ.get("SCCT_NEW_GROUP_TO_CREATOR", "").strip().lower() in ("1", "on", "true", "yes", "late"):
                     # Round 25: the client only sets its current room from NEW_GROUP(54) AFTER it has processed the
                     # CREATE_ROOM reply (it queues a pending "created room" event there). The JOIN_ROOM reply is
@@ -2632,6 +2998,7 @@ def handle_message(
                 _lobby_state.__dict__.setdefault("played", set()).add(str(_a34))
                 _lobby_state.set_ctx(session_key or f"{clt.addr[0]}:{clt.addr[1]}", _a34)
                 log_line(f"[{now_ts()}] ROUTER_WM room {_a34} joined successfully by {clt.username}; marked as played", log_fp=log_fp)
+                _join_watch_done(clt.username, _a34, log_fp=log_fp)
             except Exception:
                 pass
 
@@ -2672,8 +3039,10 @@ def handle_message(
             if lobby_subtype == 17:
                 _mid = _lobby_state.__dict__.get("next_match_id", 1)
                 _lobby_state.__dict__["next_match_id"] = _mid + 1
-                _matches[_rid] = {"id": _mid, "order": [], "values": {}, "players": [str(v.get("username")) for _k, v in _room_targets(_rid)]}
+                _matches[_rid] = {"id": _mid, "order": [], "values": {}, "players": [str(v.get("username")) for _k, v in _room_targets(_rid)], "t0": time.time()}
                 log_line(f"[{now_ts()}] RANKED_FLOW match {_mid} started in room {_rid}, players={_matches[_rid]['players']}", log_fp=log_fp)
+                # Ranked / free label (log only). The room blob does not say it plainly, so the label comes from what the
+                # consoles did in this room's earlier matches: a ranked room sends scores (msg 30), a free room never does.
                 # Round 72: log every room field that could carry the game mode (Extraction / Sabotage / Neutralisation)
                 try:
                     for _rm in _lobby_state.get_rooms():
@@ -2681,14 +3050,37 @@ def handle_message(
                             _inf = bytes(_rm.info or b"")
                             _matches[_rid]["modeinfo"] = _inf[:16].hex()
                             log_line(f"[{now_ts()}] RANKED_FLOW MODE_INFO room={_rid} config=0x{int(_rm.config):x} start_args={_raw_args} info_head={_inf[:16].hex()} info_ascii={_inf[:48]!r}", log_fp=log_fp)
+                            _rk0, _md0 = room_flags(_inf)
+                            _matches[_rid]["ranked_at_start"] = _rk0
+                            _matches[_rid]["mode_at_start"] = _md0
+                            _matches[_rid]["kind_text"] = room_flags_text(_inf)
+                            _matches[_rid]["host"] = str(getattr(_rm, "master", "") or "")
                 except Exception as _e:
                     log_line(f"[{now_ts()}] RANKED_FLOW MODE_INFO failed: {_e!r}", log_fp=log_fp)
+                try:   # Game Type and mode this match starts with (log only)
+                    _created = _lobby_state.__dict__.setdefault("room_kind", {}).get(str(_rid) + ":created", "not seen (room made before this server start)")
+                    log_line(f"[{now_ts()}] ROOM_KIND room {_rid} match {_mid} starts: {_matches[_rid].get('kind_text', 'unknown')}; room created as {_created}; host={_matches[_rid].get('host', 'unknown')!r}", log_fp=log_fp)
+                except Exception as _e:
+                    log_line(f"[{now_ts()}] ROOM_KIND failed: {_e!r}", log_fp=log_fp)
+                if RELAY_START_NOTIFY:
+                    try:   # START line in the relay log (log only); the host is the one sending msg 17
+                        _mapn = ""
+                        for _rm in _lobby_state.get_rooms():
+                            if str(getattr(_rm, "group_id", "")) == str(_rid):
+                                _mapn = _room_name_from_blob(bytes(_rm.info or b""))
+                        _relay_notify({"op": "round_start", "host": str(clt.addr[0]), "room": str(_rid), "match": str(_mid),
+                                       "map": _mapn, "user": str(clt.username or "")}, log_fp=log_fp)
+                    except Exception as _e:
+                        log_line(f"[{now_ts()}] RELAY round_start notify failed: {_e!r}", log_fp=log_fp)
                 _push_room(_rid, 62, [str(_rid), str(_mid)])
                 return _lobby_reply(msg, lobby_subtype, [_rid])
             if lobby_subtype == 30:
                 # [match id, ?, [player, max index, count, mask, [values]], ...]
                 _m = next((m for m in _matches.values() if str(m["id"]) == _rid), None)
                 if _m is not None:
+                    # SCCT_RANKED_END_CHECK: who sent a report for this match (the host every 30 s, the others once at the end)
+                    _snd = _m.setdefault("senders", {})
+                    _snd[str(clt.username)] = _snd.get(str(clt.username), 0) + 1
                     for _e in _raw_args[2:]:
                         if isinstance(_e, list) and len(_e) >= 5:
                             _nm = str(_e[0])
@@ -2701,6 +3093,31 @@ def handle_message(
                 return _lobby_reply(msg, lobby_subtype, [_rid])
             if lobby_subtype == 45:
                 _m = _matches.pop(_rid, None)
+                if _m is not None and _m["order"] and os.environ.get("SCCT_RANKED_END_CHECK", "0").strip().lower() in ("1", "on", "true", "yes"):
+                    # 2026-11-24 (KNOCKEDRIVER hosting, Mount Hospital, revenge on): at a normal ranked end every console sends
+                    # its final report (msg 30) just before the host's MATCH_FINISH. That time BLACKNIGHT and DORIAN_D sent
+                    # none and never reached the stats screen, and the revenge round never loaded. Log only: name who is missing.
+                    try:
+                        _exp = [str(p) for p in _m.get("players", []) if p]
+                        _got = _m.get("senders", {})
+                        _vals = _m["values"]
+                        _q = [n for n in _exp if isinstance(_vals.get(n), list) and len(_vals[n]) > 2 and str(_vals[n][2]) == "0"]
+                        _miss = [n for n in _exp if n not in _got and n not in _q]
+                        _won = any(isinstance(v, list) and len(v) > 1 and str(v[1]).strip() not in ("", "0") and not str(v[1]).strip().startswith("-")
+                                   for v in _vals.values())
+                        _n_ok = len(_exp) - len(_miss) - len(_q)
+                        _txt = f"final report from {_n_ok} of {len(_exp) - len(_q)} console(s)"
+                        if _q:
+                            _txt += f" (quit mid-match, not counted: {_q})"
+                        if not _miss:
+                            log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} END_CHECK ok: {_txt}", log_fp=log_fp)
+                        elif not _won:
+                            log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} END_CHECK: {_txt}; missing {_miss} - nobody won (host returned to the lobby?), so this is expected", log_fp=log_fp)
+                        else:
+                            log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} END_CHECK MISSING: {_txt}; no final report from {_miss} - "
+                                     f"their console may be stuck before the stats screen, which can block a revenge round (2026-11-24)", log_fp=log_fp)
+                    except Exception as _e:
+                        log_line(f"[{now_ts()}] RANKED_FLOW END_CHECK failed: {_e!r}", log_fp=log_fp)
                 if _m is not None:
                     if _m["order"]:
                         # The game's results parser reads 14+ ints per player (scoGLClient::LobbyRcv_FinalMatchResults reads
@@ -2717,26 +3134,6 @@ def handle_message(
                             _sdb = _json.loads(_spath.read_text(encoding="utf-8-sig")) if _spath.exists() else {}
                         except Exception:
                             _spath, _sdb = None, {}
-                        for _ix, _n in enumerate(_m["order"]):
-                            _arr = [str(x) for x in (_m["values"][_n] if isinstance(_m["values"][_n], list) else [])][:22]
-                            _arr += ["0"] * (22 - len(_arr))
-                            try: _res = int(_arr[1])
-                            except Exception: _res = 0
-                            _delta = _WIN if _res > 0 else (-_LOSS if _res < 0 else 0)
-                            _rk = "SPY" if _arr[0] == "0" else "SEN"
-                            # the client's Old Total comes from the role column (SPY_/SEN_), so the floor is applied on that
-                            _old = int(float((_sdb.get(_n) or {}).get(_rk + "_SCORE", 0) or 0))
-                            _new = max(0, _old + _delta)
-                            _plan.append((_n, _arr[0], _res, _delta, _arr[3]))
-                            if _diag:
-                                if _arr[0] == "0":
-                                    _arr[6] = str(600 + _ix); _arr[7] = str(700 + _ix); _arr[8] = "1"
-                                else:
-                                    _arr[8] = "0"; _arr[12] = str(1200 + _ix); _arr[13] = str(1300 + _ix)
-                            else:
-                                # screen mapping found in round 67: with arr[8]!=0 the "Game Results" column shows arr[7]
-                                _arr[7] = str(_new - _old); _arr[6] = str(_new); _arr[8] = "1"
-                            _rows.append([_n, _arr])
                         # Round 72: which game mode was this? state/ranked_mode.txt (NEU / SAB / EXT) set by the operator; otherwise UNK
                         _MODES = {"NEU": "NEU", "NEUTRALISATION": "NEU", "NEUTRALIZATION": "NEU", "SAB": "SAB", "SABOTAGE": "SAB", "EXT": "EXT", "EXTRACTION": "EXT"}
                         # Round 78: automatic detection from the room info blob (first byte: 0x0d Extraction, 0x0e Sabotage,
@@ -2754,17 +3151,106 @@ def handle_message(
                                 _mkey = _AUTO.get(int(str(_m.get("modeinfo", ""))[:2], 16), "UNK")
                             except Exception:
                                 _mkey = "UNK"
+                            # 2026-11-20 captures: the mode is the low 2 bits only (Free rooms are 0x09/0x0a/0x0b, and some hosts
+                            # set other bits), so the whole-byte table above gives UNK for them. SCCT_RANKED_MODE_BITS=1 reads the bits.
+                            _mbits = _m.get("mode_at_start") or "UNK"
+                            if os.environ.get("SCCT_RANKED_MODE_BITS", "0").strip().lower() in ("1", "on", "true", "yes"):
+                                _mkey = _mbits
+                            elif _mbits != _mkey:
+                                log_line(f"[{now_ts()}] RANKED_FLOW mode by bits would be {_mbits} (SCCT_RANKED_MODE_BITS=1); recording as {_mkey}", log_fp=log_fp)
                             log_line(f"[{now_ts()}] RANKED_FLOW mode auto-detected: {_mkey} (info_head={_m.get('modeinfo')!r}, file={_mtxt!r})", log_fp=log_fp)
+                        # SCCT_RANKED_MODE_FLOOR=1: floor at 0 per mode and side (needs the mode-and-side ledger and a known mode)
+                        _mode_floor = (_mkey != "UNK" and not _diag
+                                       and os.environ.get("SCCT_RANKED_MODE_FLOOR", "0").strip().lower() in ("1", "on", "true", "yes")
+                                       and os.environ.get("SCCT_RANKED_MODE_SIDE_LEDGER", "0").strip().lower() in ("1", "on", "true", "yes"))
+                        # 2026-11-23 tests: when the HOST returns everyone to the lobby mid-match, all consoles send the last
+                        # standing with every player at -1 (both sides lost) and no Game Statistics screen appears. A player who
+                        # quits on his own stays in the list as a loss for his side and the others still get a winner.
+                        # SCCT_RANKED_REQUIRE_WINNER=1: a match where nobody won is not recorded and shows 0 for everyone.
+                        _nobody_won = True
+                        for _n0 in _m["order"]:
+                            try:
+                                if int(str((_m["values"][_n0] if isinstance(_m["values"][_n0], list) else ["0", "0"])[1])) > 0:
+                                    _nobody_won = False
+                            except Exception:
+                                pass
+                        _req_win = os.environ.get("SCCT_RANKED_REQUIRE_WINNER", "0").strip().lower() in ("1", "on", "true", "yes")
+                        _skip_nowin = _nobody_won and _req_win and not _diag
+                        _quit = []
+                        for _ix, _n in enumerate(_m["order"]):
+                            _arr = [str(x) for x in (_m["values"][_n] if isinstance(_m["values"][_n], list) else [])][:22]
+                            _arr += ["0"] * (22 - len(_arr))
+                            try: _res = int(_arr[1])
+                            except Exception: _res = 0
+                            _delta = _WIN if _res > 0 else (-_LOSS if _res < 0 else 0)
+                            if _skip_nowin:
+                                _delta = 0
+                            _rk = "SPY" if _arr[0] == "0" else "SEN"
+                            # the client's Old Total comes from the role column (SPY_/SEN_), so the SCREEN reads that
+                            _disp_old = int(float((_sdb.get(_n) or {}).get(_rk + "_SCORE", 0) or 0))
+                            if _mode_floor:
+                                # 2026-11-23 tab test: the Game Statistics screen reads the played mode's tab on the player's
+                                # side, so the SCREEN'S floor is on that mode-and-side total (<MODE>_SPY_/_SEN_SCORE).
+                                # 2026-11-25 (BLACKNIGHT and TALLY_WHACKER, Mount Hospital): this floor is for the screen
+                                # only. A loss at 0 in a mode+side a player has never lost before must still cost them
+                                # their real points everywhere else (GEN/overall role/mode-only); each of those ledgers
+                                # is floored at 0 on its OWN value in _apply() below, not at this one tab's value, so an
+                                # established player's real loss is no longer swallowed by a brand-new tab sitting at 0.
+                                _disp_old = int(float((_sdb.get(_n) or {}).get(f"{_mkey}_{_rk}_SCORE", 0) or 0))
+                            _disp_new = max(0, _disp_old + _delta)
+                            _plan.append((_n, _arr[0], _res, _delta, _arr[3]))
+                            if _arr[2] == "0":
+                                # 2026-11-23 test: a player who quits mid-match is sent with arr[2] = 0 (every finisher has 1)
+                                _quit.append(_n)
+                            if _diag:
+                                if _arr[0] == "0":
+                                    _arr[6] = str(600 + _ix); _arr[7] = str(700 + _ix); _arr[8] = "1"
+                                else:
+                                    _arr[8] = "0"; _arr[12] = str(1200 + _ix); _arr[13] = str(1300 + _ix)
+                            else:
+                                # screen mapping found in round 67: with arr[8]!=0 the "Game Results" column shows arr[7]
+                                _arr[7] = str(_disp_new - _disp_old); _arr[6] = str(_disp_new); _arr[8] = "1"
+                            _rows.append([_n, _arr])
                         _min_pl = int(os.environ.get("SCCT_RANKED_MIN_PLAYERS", "4"))
                         # Round 79: a match that ends within seconds (everyone backed out to the lobby) is not a real match.
                         _min_sec = int(os.environ.get("SCCT_RANKED_MIN_SECONDS", "30"))
                         try: _maxsec = max(int(p_[4]) for p_ in _plan) if _plan else 0
                         except Exception: _maxsec = 0
+                        if _plan and _nobody_won and any(p_[2] for p_ in _plan):
+                            if _skip_nowin:
+                                log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} not recorded (nobody won: every player was sent as lost, the host returned to the lobby)", log_fp=log_fp)
+                                _plan = []
+                            else:
+                                log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} nobody won (host returned to the lobby?); recorded as before (SCCT_RANKED_REQUIRE_WINNER=1 would skip it)", log_fp=log_fp)
                         if _plan and _maxsec < _min_sec:
                             log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} not recorded (too short: {_maxsec}s < {_min_sec}s)", log_fp=log_fp)
                             _plan = []
-                        if len(_plan) >= _min_pl and any(p_[2] for p_ in _plan) and _spath is not None:
-                            def _apply(_plan=_plan, _spath=_spath, _mid=_m["id"], _mkey=_mkey):
+                        # 2026-11-20: a room created Ranking and switched to Free keeps sending scores (STRIDERSTROKE, 18 matches
+                        # on 2026-11-18/19). SCCT_RANKED_REQUIRE_RANKED=1 records a match only if its room was set to Ranking when
+                        # the match started. Off: recorded as before, with a log line saying what the rule would do.
+                        if _plan and _m.get("ranked_at_start") is False:
+                            if os.environ.get("SCCT_RANKED_REQUIRE_RANKED", "0").strip().lower() in ("1", "on", "true", "yes"):
+                                log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} not recorded (room was set to Free when the match started: {_m.get('kind_text')})", log_fp=log_fp)
+                                _plan = []
+                            else:
+                                log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} room was Free at match start but scores were sent; recorded as before (SCCT_RANKED_REQUIRE_RANKED=1 would skip it)", log_fp=log_fp)
+                        # 2026-11-24 player list test: the game shows "% completed games" = (GEN_GAMES - NB_DISC) x 100 / GEN_GAMES
+                        # (from 10 games) in the Games List, Quick Search and Player List, and adds result field 18 to its own
+                        # NB_DISC. SCCT_RANKED_DISC=1: a player who quit a recorded ranked match gets NB_DISC +1 (overall and for
+                        # the mode) and arr[18] = 1. Off: nothing counted, with a log line saying who would be.
+                        _disc_on = os.environ.get("SCCT_RANKED_DISC", "0").strip().lower() in ("1", "on", "true", "yes")
+                        _recording = len(_plan) >= _min_pl and any(p_[2] for p_ in _plan) and _spath is not None
+                        _disc = [n_ for n_ in _quit if any(p_[0] == n_ for p_ in _plan)] if _recording else []
+                        if _disc and not _disc_on:
+                            log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} quit mid-match: {_disc} (SCCT_RANKED_DISC=1 would count a disconnection)", log_fp=log_fp)
+                            _disc = []
+                        if _disc:
+                            for _r in _rows:
+                                if _r[0] in _disc:
+                                    _r[1][18] = "1"
+                            log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} disconnection counted for {_disc} (quit mid-match)", log_fp=log_fp)
+                        if _recording:
+                            def _apply(_plan=_plan, _spath=_spath, _mid=_m["id"], _mkey=_mkey, _disc=list(_disc)):
                                 try:
                                     _d = _json.loads(_spath.read_text(encoding="utf-8-sig")) if _spath.exists() else {}
                                     for _n, _team, _res, _delta, _tm in _plan:
@@ -2786,6 +3272,23 @@ def handle_message(
                                         _st[_mkey + "_GAMES"] = int(_st.get(_mkey + "_GAMES", 0) or 0) + 1
                                         _st[_mkey + "_WON"] = int(_st.get(_mkey + "_WON", 0) or 0) + (1 if _res > 0 else 0)
                                         _st[_mkey + "_TIME"] = int(_st.get(_mkey + "_TIME", 0) or 0) + _t
+                                    # Per mode and side (SCCT_RANKED_MODE_SIDE_LEDGER=1): <MODE>_SPY_/<MODE>_SEN_ SCORE/GAMES/WON/TIME,
+                                    # read by the per-mode Ranking tabs. Only adds keys; nothing above changes. Not for UNK.
+                                    if _mkey != "UNK" and os.environ.get("SCCT_RANKED_MODE_SIDE_LEDGER", "0").strip().lower() in ("1", "on", "true", "yes"):
+                                        for _n, _team, _res, _delta, _tm in _plan:
+                                            _st = _d.setdefault(_n, {})
+                                            _sd = _mkey + ("_SPY" if _team == "0" else "_SEN")
+                                            try: _t = max(0, int(_tm))
+                                            except Exception: _t = 0
+                                            _st[_sd + "_SCORE"] = max(0, int(_st.get(_sd + "_SCORE", 0) or 0) + _delta)
+                                            _st[_sd + "_GAMES"] = int(_st.get(_sd + "_GAMES", 0) or 0) + 1
+                                            _st[_sd + "_WON"] = int(_st.get(_sd + "_WON", 0) or 0) + (1 if _res > 0 else 0)
+                                            _st[_sd + "_TIME"] = int(_st.get(_sd + "_TIME", 0) or 0) + _t
+                                    for _n in _disc:   # SCCT_RANKED_DISC=1: overall and per-mode disconnections
+                                        _st = _d.setdefault(_n, {})
+                                        _st["NB_DISC"] = int(_st.get("NB_DISC", 0) or 0) + 1
+                                        if _mkey != "UNK":
+                                            _st[_mkey + "_NB_DISC"] = int(_st.get(_mkey + "_NB_DISC", 0) or 0) + 1
                                     for _st in _d.values():  # overall = spy + mercenary totals
                                         _st["GEN_SCORE"] = int(_st.get("SPY_SCORE", 0) or 0) + int(_st.get("SEN_SCORE", 0) or 0)
                                     _spath.write_text(_json.dumps(_d, indent=1), encoding="utf-8")
@@ -2802,6 +3305,26 @@ def handle_message(
                     else:
                         _final = [str(_m["id"]), "39", ["0"]]
                     log_line(f"[{now_ts()}] RANKED_FLOW match {_m['id']} finished: {_final}", log_fp=log_fp)
+                    # Game Type label (log only): reply and recording above are unchanged.
+                    try:
+                        _rk0 = _m.get("ranked_at_start"); _kt = _m.get("kind_text", "unknown")
+                        _n = len(_m["order"])
+                        if _rk0 is None:
+                            _what = f"scores from {_n} player(s)" if _n else "no scores"
+                        elif _rk0 and _n:
+                            _what = f"scores from {_n} player(s) {_m['order']}"
+                        elif _rk0:
+                            _what = "no scores this match (everyone left early or the round was cut short); nothing to record"
+                        elif _n:
+                            _what = (f"scores were sent although the room was Free at match start (room created as "
+                                     f"{_lobby_state.__dict__.get('room_kind', {}).get(str(_rid) + ':created', 'unknown')})")
+                        else:
+                            _what = "no scores, nothing to record; normal for a Free room"
+                        _t0 = _m.get("t0")
+                        _dur = f"{int(time.time() - _t0)}s" if _t0 else "unknown"
+                        log_line(f"[{now_ts()}] ROOM_KIND room {_rid} match {_m['id']} ended: {_kt} - {_what}; host={_m.get('host', 'unknown')!r}; duration={_dur}", log_fp=log_fp)
+                    except Exception as _e:
+                        log_line(f"[{now_ts()}] ROOM_KIND failed: {_e!r}", log_fp=log_fp)
                     _push_room(_rid, 71, _final)
                 else:
                     log_line(f"[{now_ts()}] RANKED_FLOW MATCH_FINISH for room {_rid} with no running match", log_fp=log_fp)
@@ -2840,6 +3363,18 @@ def handle_message(
                             for _inf in _lobby_state.rooms.values():
                                 if str(_inf["room"].group_id) == _rid:
                                     _room = _inf["room"]
+                                    if ROOMINFO_LOG:
+                                        try:   # bytes 1-3 changed (log only)
+                                            _d31 = roominfo_diff(_room.info, _blob)
+                                            if _d31:
+                                                log_line(f"[{now_ts()}] ROOMINFO: room {_rid} ({getattr(_room, 'master', '') or '?'}, {_room_name_from_blob(bytes(_blob)) or '?'}): {_d31}", log_fp=log_fp)
+                                        except Exception as _e:
+                                            log_line(f"[{now_ts()}] ROOMINFO failed: {_e!r}", log_fp=log_fp)
+                                    try:   # host switched Game Type or mode (log only)
+                                        if room_flags(_room.info) != room_flags(_blob):
+                                            log_line(f"[{now_ts()}] ROOM_KIND room {_rid} switched: {room_flags_text(_room.info)} -> {room_flags_text(_blob)}", log_fp=log_fp)
+                                    except Exception as _e:
+                                        log_line(f"[{now_ts()}] ROOM_KIND failed: {_e!r}", log_fp=log_fp)
                                     _room.info = bytes(_blob)
                                     if getattr(_room, "real_ip_addr", ""):
                                         _room.info = _rewrite_room_blob(_room.info, str(_room.ip_addr))  # keep the relay address after a map/settings change
@@ -3226,6 +3761,10 @@ def handle_message(
         if not username and hasattr(clt, 'username') and clt.username:
             username = clt.username
 
+        _ok, _why = _account_change_allowed(clt, username, userdb)
+        if not _ok:
+            log_line(f"[{now_ts()}] ROUTER_WM MODIFYUSER REFUSED: user={username!r} from {clt.addr[0]} ({_why})", log_fp=log_fp)
+            return _account_fail(msg, gsm.MESSAGE_TYPE.MODIFYUSER.value)
         if userdb is not None and username and new_password is not None:
             userdb.upsert_user(username=username, password=new_password)
             try:
@@ -3253,6 +3792,10 @@ def handle_message(
         if not username and hasattr(clt, 'username') and clt.username:
             username = clt.username
 
+        _ok, _why = _account_change_allowed(clt, username, userdb)
+        if not _ok:
+            log_line(f"[{now_ts()}] ROUTER_WM REMOVEACCOUNT REFUSED: user={username!r} from {clt.addr[0]} ({_why})", log_fp=log_fp)
+            return _account_fail(msg, gsm.MESSAGE_TYPE.REMOVEACCOUNT.value)
         if userdb is not None and username:
             userdb.remove_user(username)
             try:
