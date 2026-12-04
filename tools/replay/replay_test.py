@@ -55,7 +55,10 @@ GOLDEN = HERE / "golden"
 # live launchers set SCCT_R9=none, and ubi-gs-go answers it the same way.
 AWAITED = {3, 8, 10, 12, 14, 15, 17, 23, 24, 27, 30, 31, 33, 36, 40, 41}
 
-QUIET = 0.35  # seconds without traffic that end a step's reply window
+# Seconds without traffic that end a step's reply window. The server pushes the room list (53) 0.3 s after a
+# room changes and again ~0.6 s later (SCCT_REPUSH_DELAY), so the window must outlast both or the push lands in
+# the next step on some machines and not others. Override with SCOPS_REPLAY_QUIET.
+QUIET = float(os.environ.get("SCOPS_REPLAY_QUIET", "1.2"))
 
 
 # ---------------------------------------------------------------- sandbox and environment

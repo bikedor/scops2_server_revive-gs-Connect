@@ -3972,6 +3972,10 @@ def client_thread(conn: socket.socket, addr: tuple[str, int], args: argparse.Nam
                 data = conn.recv(8192)
             except socket.timeout:
                 continue
+            except (ConnectionResetError, ConnectionAbortedError):
+                # The client cut the connection (PS2 switched off, network drop). Same as a normal close: the finally
+                # below does the cleanup; this only stops the thread ending with a traceback in the log.
+                break
             if not data:
                 break
 
