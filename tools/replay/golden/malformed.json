@@ -1,0 +1,231 @@
+[
+ {
+  "step": 0,
+  "op": "connect",
+  "from": "127.0.0.10",
+  "conn": "eve",
+  "received": {
+   "eve": [
+    {
+     "type": "KEY_EXCHANGE",
+     "dl": [
+      "1",
+      [
+       "1",
+       "260",
+       {
+        "bin": "00020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008361e40b5ba3d4dea841249610e5e1a03a637ba1784fa17bea4284332e0df3e8af3354a60e80e7c21dda43c03b95682f22ca1ef7cd152dfa16facf514222bdc90000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003"
+       }
+      ]
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "step": 1,
+  "op": "send",
+  "conn": "eve",
+  "sent": {
+   "type": "LOGINWAITMODULE",
+   "dl": [
+    "eve"
+   ]
+  },
+  "received": {
+   "eve": [
+    {
+     "type": "GSSUCCESS",
+     "dl": [
+      {
+       "bin": "4d"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "step": 2,
+  "op": "send",
+  "conn": "eve",
+  "sent": {
+   "type": "LOGINFRIENDS",
+   "dl": [
+    {
+     "bin": "00000000"
+    },
+    {
+     "bin": "00000000"
+    }
+   ]
+  },
+  "received": {
+   "eve": [
+    {
+     "type": "GSSUCCESS",
+     "dl": [
+      {
+       "bin": "4e"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "step": 3,
+  "op": "send",
+  "conn": "eve",
+  "sent": {
+   "type": "LOBBY_MSG",
+   "dl": [
+    "21",
+    [
+     "SPLINTERCELL3PS2US"
+    ]
+   ]
+  },
+  "received": {
+   "eve": [
+    {
+     "type": "LOBBY_MSG",
+     "dl": [
+      "38",
+      [
+       "21"
+      ]
+     ]
+    },
+    {
+     "type": "LOBBY_MSG",
+     "dl": [
+      "53",
+      [
+       "1",
+       "256",
+       [
+        "0"
+       ],
+       [
+        [
+         "0",
+         "www.splintercellonline.net",
+         "1",
+         "1",
+         "0",
+         "448",
+         "1",
+         "",
+         "",
+         "",
+         {
+          "bin": ""
+         },
+         "0",
+         "16",
+         "1"
+        ]
+       ]
+      ]
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "step": 4,
+  "op": "send",
+  "conn": "eve",
+  "sent": {
+   "type": "LOBBY_MSG",
+   "dl": [
+    "99",
+    []
+   ]
+  },
+  "received": {
+   "eve": [
+    {
+     "type": "GSSUCCESS"
+    }
+   ]
+  }
+ },
+ {
+  "step": 5,
+  "op": "send",
+  "conn": "eve",
+  "sent": {
+   "type": "LOBBY_MSG",
+   "dl": [
+    "12",
+    [
+     "1"
+    ]
+   ]
+  },
+  "received": {
+   "eve": [
+    {
+     "type": "LOBBY_MSG",
+     "dl": [
+      "38",
+      [
+       "12",
+       [
+        "100",
+        "eve",
+        "1"
+       ]
+      ]
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "step": 6,
+  "op": "send",
+  "conn": "eve",
+  "sent": {
+   "type": "LOBBY_MSG",
+   "dl": [
+    "24",
+    []
+   ]
+  },
+  "received": {
+   "eve": [
+    {
+     "type": "GSSUCCESS"
+    }
+   ]
+  }
+ },
+ {
+  "step": 7,
+  "op": "raw",
+  "conn": "eve",
+  "sent": {
+   "raw": "000006013a01"
+  },
+  "received": {}
+ },
+ {
+  "step": 8,
+  "op": "send",
+  "conn": "eve",
+  "sent": {
+   "type": "STILLALIVE",
+   "dl": null
+  },
+  "received": {
+   "eve": [
+    {
+     "type": "STILLALIVE"
+    }
+   ]
+  }
+ }
+]

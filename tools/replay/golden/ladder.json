@@ -1,0 +1,265 @@
+[
+ {
+  "step": 0,
+  "op": "connect",
+  "from": "127.0.0.10",
+  "conn": "alice",
+  "received": {}
+ },
+ {
+  "step": 1,
+  "op": "send",
+  "conn": "alice",
+  "sent": {
+   "type": "LOGINWAITMODULE",
+   "dl": [
+    "alice"
+   ]
+  },
+  "received": {
+   "alice": [
+    {
+     "type": "GSSUCCESS",
+     "dl": [
+      {
+       "bin": "4d"
+      },
+      []
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "step": 2,
+  "op": "send",
+  "conn": "alice",
+  "sent": {
+   "type": "PROXY_HANDLER",
+   "dl": [
+    "1281",
+    "1",
+    [
+     "1",
+     [
+      "1",
+      "SPLINTERCELL3PS2US",
+      "0",
+      "0",
+      [
+       "2",
+       [
+        "alice"
+       ]
+      ],
+      [
+       [
+        "GEN_LEVEL",
+        "GEN_SCORE",
+        "SPY_LEVEL",
+        "SPY_SCORE",
+        "SEN_LEVEL",
+        "SEN_SCORE",
+        "GEN_GAMES",
+        "NB_DISC"
+       ],
+       [],
+       []
+      ]
+     ]
+    ]
+   ]
+  },
+  "received": {
+   "alice": [
+    {
+     "type": "PROXY_HANDLER",
+     "dl": [
+      "1281",
+      "1",
+      [
+       "38",
+       [
+        "1",
+        [
+         "1",
+         "1",
+         [
+          [
+           "GEN_LEVEL",
+           "GEN_LEVEL"
+          ],
+          [
+           "GEN_SCORE",
+           "GEN_SCORE"
+          ],
+          [
+           "SPY_LEVEL",
+           "SPY_LEVEL"
+          ],
+          [
+           "SPY_SCORE",
+           "SPY_SCORE"
+          ],
+          [
+           "SEN_LEVEL",
+           "SEN_LEVEL"
+          ],
+          [
+           "SEN_SCORE",
+           "SEN_SCORE"
+          ],
+          [
+           "GEN_GAMES",
+           "GEN_GAMES"
+          ],
+          [
+           "NB_DISC",
+           "NB_DISC"
+          ]
+         ],
+         [
+          [
+           "1",
+           "0",
+           "1",
+           "0",
+           "1",
+           "0",
+           "0",
+           "0"
+          ]
+         ]
+        ]
+       ]
+      ]
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "step": 3,
+  "op": "send",
+  "conn": "alice",
+  "sent": {
+   "type": "PROXY_HANDLER",
+   "dl": [
+    "1281",
+    "2",
+    [
+     "1",
+     [
+      "2",
+      "SPLINTERCELL3PS2US",
+      "0",
+      "0",
+      [
+       "3",
+       [
+        "0",
+        "31"
+       ]
+      ],
+      [
+       [
+        "ALIAS",
+        "GLOBAL_RANK",
+        "GEN_LEVEL",
+        "GEN_SCORE",
+        "GEN_GAMES",
+        "GEN_WON",
+        "GEN_WINRATIO",
+        "GEN_TIME",
+        "SPY_TIME",
+        "SEN_TIME"
+       ],
+       [
+        "GEN_SCORE",
+        "0"
+       ],
+       []
+      ]
+     ]
+    ]
+   ]
+  },
+  "received": {
+   "alice": [
+    {
+     "type": "PROXY_HANDLER",
+     "dl": [
+      "1281",
+      "2",
+      [
+       "38",
+       [
+        "1",
+        [
+         "2",
+         "1",
+         [
+          [
+           "ALIAS",
+           "ALIAS"
+          ],
+          [
+           "GLOBAL_RANK",
+           "GLOBAL_RANK"
+          ],
+          [
+           "GEN_LEVEL",
+           "GEN_LEVEL"
+          ],
+          [
+           "GEN_SCORE",
+           "GEN_SCORE"
+          ],
+          [
+           "GEN_GAMES",
+           "GEN_GAMES"
+          ],
+          [
+           "GEN_WON",
+           "GEN_WON"
+          ],
+          [
+           "GEN_WINRATIO",
+           "GEN_WINRATIO"
+          ],
+          [
+           "GEN_TIME",
+           "GEN_TIME"
+          ],
+          [
+           "SPY_TIME",
+           "SPY_TIME"
+          ],
+          [
+           "SEN_TIME",
+           "SEN_TIME"
+          ]
+         ],
+         [
+          [
+           "alice",
+           "1",
+           "1",
+           "0",
+           "0",
+           "0",
+           "0",
+           "0",
+           "0",
+           "0"
+          ]
+         ]
+        ]
+       ]
+      ]
+     ]
+    }
+   ]
+  }
+ }
+]
